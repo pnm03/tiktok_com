@@ -293,15 +293,21 @@ function parseMetricToken(raw = '') {
 async function scrapeStudioContentRows(page) {
   const rawRows = await page.evaluate(() => {
     const anchors = Array.from(document.querySelectorAll('a[href*="/video/"], a[href*="/photo/"]'));
-    const seen = new Set();
+    const seen = new Map();
     const out = [];
     for (const a of anchors) {
       const href = a.href || '';
       const idMatch = href.match(/\/(?:video|photo)\/(\d+)/);
       if (!idMatch) continue;
       const itemId = idMatch[1];
-      if (seen.has(itemId)) continue;
-      seen.add(itemId);
+      const anchorText = (a.textContent || '').trim();
+      if (seen.has(itemId)) {
+        const prev = seen.get(itemId);
+        if (anchorText && (!prev.title || anchorText.length > prev.title.length)) {
+          prev.title = anchorText;
+        }
+        continue;
+      }
 
       let row = a.parentElement;
       while (row && row.parentElement) {
@@ -316,13 +322,15 @@ async function scrapeStudioContentRows(page) {
         .map((l) => l.trim())
         .filter(Boolean);
 
-      out.push({
+      const entry = {
         itemId,
         url: href,
-        title: (a.textContent || '').trim(),
+        title: anchorText || lines[0] || '',
         thumbUrl: img ? img.src : '',
         lines,
-      });
+      };
+      seen.set(itemId, entry);
+      out.push(entry);
     }
     return out;
   });
@@ -355,6 +363,7 @@ async function scrapeStudioContentRows(page) {
       itemId: r.itemId,
       url: r.url,
       title: r.title,
+      lines: r.lines,
       thumbUrl: r.thumbUrl,
       publishedLabel,
       privacyLabel,
@@ -1088,12 +1097,24 @@ export async function publishPostOnTikTok({
     const knownItemIds = dbApi.getKnownAccountItemIds(account.id);
     const norm = (s) =>
       String(s || '')
+        .normalize('NFC')
         .replace(/#\S+/g, ' ')
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
         .replace(/\s+/g, ' ')
         .trim()
         .toLowerCase();
-    const expectedFull = norm(post.slideshow_config?.photoTitle || captionFinal || post.caption_raw || '');
-    const expectedKey = expectedFull.slice(0, 22).trim();
+    const expectedKeys = [
+      String(captionFinal || '').split(/\r?\n/)[0],
+      captionFinal,
+      post.slideshow_config?.photoTitle,
+      post.caption_raw,
+    ]
+      .map((s) => norm(s).slice(0, 20).trim())
+      .filter((k, idx, arr) => k.length >= 8 && arr.indexOf(k) === idx);
+    const rowMatchesExpected = (r) => {
+      const hay = norm(`${r.title || ''} ${(r.lines || []).join(' ')}`);
+      return expectedKeys.some((k) => hay.includes(k));
+    };
 
     let directPostUrl = null;
     let detectedHandle = '';
@@ -1136,8 +1157,8 @@ export async function publishPostOnTikTok({
           const freshRows = latestRows.filter((r) => r.itemId && !knownItemIds.has(String(r.itemId)));
 
           let matchedRow = null;
-          if (expectedKey.length >= 8) {
-            matchedRow = freshRows.find((r) => norm(r.title).includes(expectedKey));
+          if (expectedKeys.length > 0) {
+            matchedRow = freshRows.find(rowMatchesExpected);
           }
           if (!matchedRow && freshRows.length > 0) {
             // If a brand-new item appeared at the very top of the channel right after publishing
@@ -1147,8 +1168,8 @@ export async function publishPostOnTikTok({
             }
           }
           // Fallback only when DB had zero known IDs (very first post) AND title clearly matches
-          if (!matchedRow && knownItemIds.size === 0 && expectedKey.length >= 8) {
-            matchedRow = latestRows.find((r) => norm(r.title).includes(expectedKey));
+          if (!matchedRow && knownItemIds.size === 0 && expectedKeys.length > 0) {
+            matchedRow = latestRows.find(rowMatchesExpected);
           }
 
           if (matchedRow?.url) {

@@ -312,10 +312,37 @@ function hydrateBuffSchedule(row) {
 
 function normalizeCompareText(str) {
   return String(str || '')
+    .normalize('NFC')
     .replace(/#\S+/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
+}
+
+function getPostMatchKeys(post) {
+  const candidates = [
+    String(post.caption_final || '').split(/\r?\n/)[0],
+    post.caption_final,
+    String(post.caption_raw || '').split(/\r?\n/)[0],
+    post.caption_raw,
+    post.slideshow_config?.photoTitle,
+    `${post.slideshow_config?.photoTitle || ''} ${post.caption_final || ''}`,
+  ];
+  const keys = [];
+  const seen = new Set();
+  for (const raw of candidates) {
+    const norm = normalizeCompareText(raw);
+    if (!norm) continue;
+    for (const len of [28, 18, 12]) {
+      const k = norm.slice(0, len).trim();
+      if (k.length >= 8 && !seen.has(k)) {
+        seen.add(k);
+        keys.push(k);
+      }
+    }
+  }
+  return keys;
 }
 
 function extractItemIdFromUrl(url) {
@@ -950,64 +977,123 @@ export const dbApi = {
       byItemId.set(itemId, { ...it, itemId, viewsCount: views, likesCount: likes, commentsCount: comments });
     }
 
-    // Tự động khớp lại link cho bài đăng bị thiếu link hoặc bị lệch link bài cũ (chỉ sửa khi khớp tiêu đề rõ ràng, duy nhất)
-    if (byItemId.size > 0) {
-      const completedPosts = db
-        .prepare(
-          `SELECT id, tiktok_url, caption_final, caption_raw, slideshow_config
-           FROM posts
-           WHERE account_id = ? AND status = 'completed' AND post_mode != 'draft'
-           ORDER BY created_at DESC
-           LIMIT 50`
-        )
-        .all(accountId)
-        .map((r) => ({ ...r, slideshow_config: parseJsonSafe(r.slideshow_config, {}) }));
-
-      const assignedIds = new Set(
-        completedPosts.map((p) => extractItemIdFromUrl(p.tiktok_url)).filter(Boolean)
-      );
-      const allSynced = Array.from(byItemId.values());
-      const fixUrlStmt = db.prepare('UPDATE posts SET tiktok_url = ?, updated_at = ? WHERE id = ?');
-      const fixSchedUrlStmt = db.prepare(
-        "UPDATE buff_schedules SET target_url = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled'"
-      );
-
-      for (const p of completedPosts) {
-        const expectedFull = normalizeCompareText(
-          p.slideshow_config?.photoTitle || p.caption_final || p.caption_raw || ''
-        );
-        const key = expectedFull.slice(0, 22).trim();
-        if (key.length < 10) continue;
-
-        const currentId = extractItemIdFromUrl(p.tiktok_url);
-        const currentItem = currentId ? byItemId.get(currentId) : null;
-        const currentMatches = currentItem && normalizeCompareText(currentItem.title).includes(key);
-        if (currentMatches) continue;
-
-        // Chỉ sửa khi chưa có link, hoặc link hiện tại trỏ sang 1 bài khác hẳn tiêu đề
-        if (!currentId || currentItem) {
-          const matches = allSynced.filter((it) => it.url && normalizeCompareText(it.title).includes(key));
-          let chosen = null;
-          if (matches.length === 1) {
-            chosen = matches[0];
-          } else if (matches.length > 1) {
-            const unassigned = matches.filter((it) => !assignedIds.has(it.itemId));
-            if (unassigned.length === 1) chosen = unassigned[0];
-          }
-          if (chosen && chosen.url && chosen.itemId !== currentId) {
-            fixUrlStmt.run(chosen.url, now, p.id);
-            fixSchedUrlStmt.run(chosen.url, now, p.id);
-            assignedIds.add(chosen.itemId);
-          }
-        }
-      }
-    }
+    // Tự động khớp lại link cho bài đăng bị thiếu link hoặc bị lệch link bài cũ
+    this.repairPostLinksForAccount(accountId);
 
     for (const it of byItemId.values()) {
       updatePostStatsStmt.run(it.viewsCount, it.likesCount, it.commentsCount, now, accountId, `%/${it.itemId}%`);
     }
 
     return this.listChannelVideos({ accountId });
+  },
+
+  repairPostLinksForAccount(accountId) {
+    if (!accountId) return 0;
+    const now = new Date().toISOString();
+    const allSynced = db
+      .prepare(
+        `SELECT item_id, url, title, views_count, likes_count, comments_count
+         FROM channel_videos
+         WHERE account_id = ? AND url IS NOT NULL AND url != ''
+         ORDER BY LENGTH(item_id) DESC, item_id DESC
+         LIMIT 100`
+      )
+      .all(accountId)
+      .map((r) => ({
+        itemId: String(r.item_id),
+        url: r.url,
+        title: r.title || '',
+        titleNorm: normalizeCompareText(r.title || ''),
+        viewsCount: Number(r.views_count || 0),
+        likesCount: Number(r.likes_count || 0),
+        commentsCount: Number(r.comments_count || 0),
+      }));
+
+    if (allSynced.length === 0) return 0;
+    const byItemId = new Map(allSynced.map((it) => [it.itemId, it]));
+
+    const completedPosts = db
+      .prepare(
+        `SELECT id, tiktok_url, caption_final, caption_raw, slideshow_config, created_at
+         FROM posts
+         WHERE account_id = ? AND status = 'completed' AND post_mode != 'draft'
+         ORDER BY COALESCE(published_at, created_at) DESC, rowid DESC
+         LIMIT 60`
+      )
+      .all(accountId)
+      .map((r) => ({ ...r, slideshow_config: parseJsonSafe(r.slideshow_config, {}) }));
+
+    const fixPostStmt = db.prepare(
+      `UPDATE posts
+       SET tiktok_url = ?, views_count = ?, likes_count = ?, comments_count = ?, stats_updated_at = ?, updated_at = ?
+       WHERE id = ?`
+    );
+    const fixSchedUrlStmt = db.prepare(
+      "UPDATE buff_schedules SET target_url = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled'"
+    );
+
+    const usedItemIds = new Set();
+    let fixedCount = 0;
+
+    // Pass 1: Chỉ giữ nguyên những bài đã khớp đúng tiêu đề VÀ là duy nhất (hoặc không có bài mới hơn trùng tiêu đề đang bị bỏ trống)
+    const needsRepair = [];
+    for (const p of completedPosts) {
+      const keys = getPostMatchKeys(p);
+      const currentId = extractItemIdFromUrl(p.tiktok_url);
+      const currentItem = currentId ? byItemId.get(currentId) : null;
+      const currentMatches =
+        currentItem && keys.length > 0 && keys.some((k) => currentItem.titleNorm.includes(k));
+      const sameTitleMatches =
+        currentMatches && keys[0] ? allSynced.filter((it) => it.titleNorm.includes(keys[0])) : [];
+
+      if (currentMatches && sameTitleMatches.length === 1 && !usedItemIds.has(currentId)) {
+        usedItemIds.add(currentId);
+      } else if (keys.length > 0) {
+        needsRepair.push({ post: p, keys, currentId });
+      }
+    }
+
+    // Pass 2: Khớp các bài bị thiếu link / bị trỏ nhầm bài cũ (ưu tiên bài mới nhất trước, khớp key dài nhất trước)
+    for (const { post: p, keys, currentId } of needsRepair) {
+      let chosen = null;
+      for (const k of keys) {
+        const matches = allSynced.filter((it) => it.titleNorm.includes(k));
+        if (matches.length === 0) continue;
+        const unused = matches.filter((it) => !usedItemIds.has(it.itemId));
+        if (unused.length === 1) {
+          chosen = unused[0];
+          break;
+        }
+        if (unused.length > 1) {
+          // Nhiều bài cùng tiêu đề: chọn bài mới nhất chưa được gán (vì completedPosts cũng đang duyệt từ mới nhất)
+          chosen = unused[0];
+          break;
+        }
+        if (matches.length === 1) {
+          chosen = matches[0];
+          break;
+        }
+      }
+
+      if (chosen && chosen.url) {
+        usedItemIds.add(chosen.itemId);
+        if (chosen.itemId !== currentId || p.tiktok_url !== chosen.url) {
+          fixPostStmt.run(
+            chosen.url,
+            chosen.viewsCount,
+            chosen.likesCount,
+            chosen.commentsCount,
+            now,
+            now,
+            p.id
+          );
+          fixSchedUrlStmt.run(chosen.url, now, p.id);
+          fixedCount += 1;
+        }
+      }
+    }
+
+    return fixedCount;
   },
 
   listChannelVideos({ accountId, limit = 50 } = {}) {
@@ -1102,3 +1188,17 @@ export const dbApi = {
     };
   },
 };
+
+// Tự động kiểm tra & khớp lại link các bài đăng bị lệch ngay khi khởi động server
+try {
+  const accIds = db.prepare('SELECT DISTINCT account_id FROM channel_videos').all();
+  let totalFixed = 0;
+  for (const r of accIds) {
+    if (r.account_id) totalFixed += dbApi.repairPostLinksForAccount(r.account_id);
+  }
+  if (totalFixed > 0) {
+    console.log(`[LinkRepair] Đã tự động khớp lại đúng link cho ${totalFixed} bài đăng.`);
+  }
+} catch {
+  // ignore startup repair error
+}
