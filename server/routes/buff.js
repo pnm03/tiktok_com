@@ -105,7 +105,9 @@ router.get('/orders', (req, res) => {
     const status = typeof req.query.status === 'string' ? req.query.status : '';
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const servicePath = typeof req.query.servicePath === 'string' ? req.query.servicePath : '';
-    const opts = { offset, status, q, servicePath };
+    const postId = typeof req.query.postId === 'string' ? req.query.postId : '';
+    const targetUrl = typeof req.query.targetUrl === 'string' ? req.query.targetUrl : '';
+    const opts = { offset, status, q, servicePath, postId, targetUrl };
     res.json({
       orders: dbApi.listBuffOrders(limit, opts),
       total: dbApi.countBuffOrders(opts),
@@ -257,8 +259,10 @@ router.get('/schedules', (req, res) => {
   try {
     const limit = Number(req.query.limit) || 100;
     const status = typeof req.query.status === 'string' ? req.query.status : '';
+    const postId = typeof req.query.postId === 'string' ? req.query.postId : '';
+    const targetUrl = typeof req.query.targetUrl === 'string' ? req.query.targetUrl : '';
     res.json({
-      schedules: dbApi.listBuffSchedules(limit, { status }),
+      schedules: dbApi.listBuffSchedules(limit, { status, postId, targetUrl }),
     });
   } catch (err) {
     fail(res, err, 500);

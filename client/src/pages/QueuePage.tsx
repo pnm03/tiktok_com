@@ -36,9 +36,9 @@ interface QueuePageProps {
 
 const FILTERS = [
   { id: 'all', label: 'Tất cả' },
+  { id: 'completed', label: 'Danh sách video đã đăng' },
   { id: 'active', label: 'Đang chạy / Chờ lịch' },
   { id: 'waiting_captcha', label: 'Cần xác minh CAPTCHA' },
-  { id: 'completed', label: 'Thành công' },
   { id: 'failed', label: 'Thất bại' },
 ];
 
@@ -48,7 +48,7 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [previewVideo, setPreviewVideo] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [buffTarget, setBuffTarget] = useState<{ url: string; postId: string | null } | null>(null);
+  const [buffTarget, setBuffTarget] = useState<{ url: string; postId: string | null; title?: string } | null>(null);
 
   const copyText = async (text: string, idKey: string, toastMsg = 'Đã sao chép link bài đăng TikTok!') => {
     try {
@@ -100,9 +100,9 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-extrabold text-white tracking-tight">Lịch đăng & Hàng đợi tự động</h2>
+          <h2 className="text-xl font-extrabold text-white tracking-tight">Lịch đăng & Danh sách video đã đăng</h2>
           <p className="text-xs text-zinc-400 mt-0.5">
-            Theo dõi tiến trình xử lý video FFmpeg, xoay proxy và đăng bài TikTok theo thời gian thực.
+            Quản lý danh sách video đã đăng kèm ngày giờ đăng chi tiết, theo dõi tiến trình và đặt Buff cho từng bài.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -248,6 +248,12 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
                     </p>
 
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-400">
+                      {post.status === 'completed' && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-semibold font-mono">
+                          <CalendarClock className="w-3 h-3 text-emerald-400" />
+                          Đăng lúc: {formatDateTime(post.published_at || post.updated_at)}
+                        </span>
+                      )}
                       {post.music_mode !== 'none' && (
                         <span className="flex items-center gap-1 text-[#25f4ee]">
                           <Music className="w-3 h-3" />
@@ -257,7 +263,7 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
                       {post.scheduled_at && (
                         <span className="font-mono">Hẹn lúc: {formatDateTime(post.scheduled_at)}</span>
                       )}
-                      <span className="text-zinc-500">Cập nhật: {formatDateTime(post.updated_at)}</span>
+                      <span className="text-zinc-500">Tạo lúc: {formatDateTime(post.created_at)}</span>
                     </div>
 
                     {/* Progress bar & Step */}
@@ -310,7 +316,13 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
                         </button>
                         <button
                           type="button"
-                          onClick={() => setBuffTarget({ url: post.tiktok_url!, postId: post.id })}
+                          onClick={() =>
+                            setBuffTarget({
+                              url: post.tiktok_url!,
+                              postId: post.id,
+                              title: (post.caption_final || post.caption_raw || '').split('\n')[0],
+                            })
+                          }
                           title="Buff like / view cho video này"
                           className="px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 bg-[#fe2c55]/15 hover:bg-[#fe2c55]/25 text-[#ff6080] border border-[#fe2c55]/30 transition-all cursor-pointer"
                         >
@@ -504,6 +516,8 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
         onToast={onToast}
         initialUrl={buffTarget?.url}
         postId={buffTarget?.postId}
+        postTitle={buffTarget?.title}
+        onOrdered={onRefresh}
       />
     </div>
   );

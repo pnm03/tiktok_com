@@ -4,6 +4,7 @@ import {
   CalendarClock,
   Check,
   Clock,
+  Dices,
   ExternalLink,
   Flame,
   Loader2,
@@ -12,11 +13,12 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, formatDateTime } from '../lib/api';
 import type {
   BuffAvailableService,
   BuffOrderItem,
   BuffOrderResultItem,
+  BuffScheduleItem,
   BuffServiceMap,
   BuffServicesResult,
 } from '../types';
@@ -75,7 +77,18 @@ interface BuffModalProps {
   initialServicePath?: string;
   initialMapId?: number | null;
   postId?: string | null;
+  postTitle?: string;
   onOrdered?: () => void;
+}
+
+export function randomBuffQty(min = 1, max = 1000000): number {
+  const lo = Math.max(min, 3500);
+  const hi = Math.min(max, 4200);
+  if (lo <= hi) {
+    return lo + Math.floor(Math.random() * (hi - lo + 1));
+  }
+  const fallbackHi = Math.min(max, Math.max(min, 4200));
+  return min + Math.floor(Math.random() * Math.max(1, fallbackHi - min + 1));
 }
 
 export function formatVnd(value: number): string {
@@ -129,6 +142,7 @@ const BuffModal: React.FC<BuffModalProps> = ({
   initialServicePath,
   initialMapId,
   postId,
+  postTitle,
   onOrdered,
 }) => {
   const [services, setServices] = useState<BuffServicesResult | null>(null);
@@ -145,6 +159,7 @@ const BuffModal: React.FC<BuffModalProps> = ({
   const [results, setResults] = useState<BuffOrderResultItem[] | null>(null);
   const [opening, setOpening] = useState(false);
   const [recent, setRecent] = useState<BuffOrderItem[]>([]);
+  const [postSchedules, setPostSchedules] = useState<BuffScheduleItem[]>([]);
 
   const availableServices = useMemo(() => {
     const list = services?.availableServices;
@@ -211,14 +226,34 @@ const BuffModal: React.FC<BuffModalProps> = ({
     []
   );
 
-  const loadRecent = useCallback(async () => {
-    try {
-      const list = await api.listBuffOrders(5);
-      setRecent(list.orders || []);
-    } catch {
-      /* im lặng */
-    }
-  }, []);
+  const singleTargetUrl = parsedLinks.length === 1 ? parsedLinks[0] : initialUrl || '';
+  const hasScopedTarget = Boolean(postId || singleTargetUrl);
+
+  const loadRecent = useCallback(
+    async (overrideUrl?: string) => {
+      const urlKey = overrideUrl ?? singleTargetUrl;
+      if (!postId && !urlKey) {
+        setRecent([]);
+        setPostSchedules([]);
+        return;
+      }
+      try {
+        const filterOpts = {
+          postId: postId || undefined,
+          targetUrl: urlKey || undefined,
+        };
+        const [list, scheds] = await Promise.all([
+          api.listBuffOrders(20, filterOpts),
+          api.listBuffSchedules(10, '', filterOpts).catch(() => ({ schedules: [] as BuffScheduleItem[] })),
+        ]);
+        setRecent(list.orders || []);
+        setPostSchedules((scheds.schedules || []).filter((s) => s.status === 'scheduled' || s.status === 'running'));
+      } catch {
+        /* im lặng */
+      }
+    },
+    [postId, singleTargetUrl]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -228,8 +263,13 @@ const BuffModal: React.FC<BuffModalProps> = ({
     setOrderMode('now');
     setScheduledAt(toLocalDatetimeInput(new Date(Date.now() + 60 * 60000)));
     loadServices(false, initialServicePath || undefined, initialMapId ?? null);
+    loadRecent(initialUrl || '');
+  }, [open, initialUrl, initialServicePath, initialMapId, loadServices]);
+
+  useEffect(() => {
+    if (!open) return;
     loadRecent();
-  }, [open, initialUrl, initialServicePath, initialMapId, loadServices, loadRecent]);
+  }, [open, loadRecent]);
 
   useEffect(() => {
     if (selected) {
@@ -360,6 +400,13 @@ const BuffModal: React.FC<BuffModalProps> = ({
         </div>
 
         <div className="p-5 space-y-4">
+          {postTitle && (
+            <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] px-3.5 py-2.5">
+              <p className="text-[10.5px] uppercase tracking-wider text-zinc-500 font-semibold">Bài đăng đang chọn buff</p>
+              <p className="text-xs font-bold text-white truncate mt-0.5">{postTitle}</p>
+            </div>
+          )}
+
           {/* Thanh chuyển nhanh dịch vụ TikTok */}
           <div>
             <div className="flex items-center justify-between mb-1.5">
@@ -521,7 +568,7 @@ const BuffModal: React.FC<BuffModalProps> = ({
                     onChange={(e) => setQuantity(Number(e.target.value))}
                     className="w-full bg-[#0b0b0e] border border-white/10 rounded-xl px-3 py-2.5 text-[13px] font-mono text-zinc-100 outline-none focus:border-[#fe2c55]/60"
                   />
-                  <div className="flex gap-1.5 mt-2">
+                  <div className="flex flex-wrap gap-1.5 mt-2">
                     {quickQuantities.map((v) => (
                       <button
                         key={v}
@@ -536,6 +583,14 @@ const BuffModal: React.FC<BuffModalProps> = ({
                         {v.toLocaleString('vi-VN')}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={() => setQuantity(randomBuffQty(selected?.min || 1, selected?.max || 1000000))}
+                      title="Chọn ngẫu nhiên số lượng tự nhiên từ 3.500 đến 4.200"
+                      className="px-2.5 py-1 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/35 text-purple-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Dices className="w-3.5 h-3.5" /> Random (3.5k–4.2k)
+                    </button>
                   </div>
                 </div>
                 <div>
@@ -684,42 +739,101 @@ const BuffModal: React.FC<BuffModalProps> = ({
                 </div>
               )}
 
-              {recent.length > 0 && (
+              {hasScopedTarget && (
                 <div className="space-y-1.5">
-                  <p className="text-[12px] font-semibold text-zinc-300">Đơn buff gần đây</p>
-                  <div className="rounded-xl border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
-                    {recent.map((o) => {
-                      const badge = serviceBadgeLabel(o);
-                      return (
-                        <div key={o.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[12px] font-semibold text-zinc-200">
+                      Thông tin đã buff cho riêng bài này
+                    </p>
+                    {recent.length > 0 && (
+                      <span className="text-[11px] font-bold text-[#25f4ee]">
+                        {recent.filter((o) => o.status === 'success').length} đơn thành công · Tổng{' '}
+                        {recent
+                          .filter((o) => o.status === 'success')
+                          .reduce((sum, o) => sum + (Number(o.quantity) || 0), 0)
+                          .toLocaleString('vi-VN')}{' '}
+                        lượt ·{' '}
+                        {formatVnd(
+                          recent
+                            .filter((o) => o.status === 'success')
+                            .reduce((sum, o) => sum + (Number(o.total_price) || 0), 0)
+                        )}
+                      </span>
+                    )}
+                  </div>
+
+                  {postSchedules.length > 0 && (
+                    <div className="rounded-xl border border-[#25f4ee]/25 bg-[#25f4ee]/[0.06] divide-y divide-white/[0.06] overflow-hidden">
+                      {postSchedules.map((s) => (
+                        <div key={s.id} className="px-3 py-2 flex items-center justify-between gap-2">
                           <div className="min-w-0">
-                            <p className="text-[11.5px] text-zinc-300 truncate flex items-center gap-1.5">
-                              {badge && (
-                                <span className="px-1.5 py-0.5 rounded bg-[#25f4ee]/15 text-[#25f4ee] text-[10px] font-bold shrink-0">
-                                  {badge}
-                                </span>
-                              )}
-                              <span className="truncate">
-                                {shortServerName(o.service_name)} · {o.quantity} · {formatVnd(o.total_price)}
-                              </span>
+                            <p className="text-[11.5px] text-cyan-100 font-semibold truncate">
+                              ⏳ Đang hẹn buff {s.quantity.toLocaleString('vi-VN')} {s.service_title || 'lượt'} ·{' '}
+                              {formatVnd(s.total_price)}
                             </p>
-                            <p className="text-[10.5px] text-zinc-500 font-mono truncate">{o.target_url}</p>
+                            <p className="text-[10.5px] text-cyan-200/75">
+                              Hẹn lúc: {formatDateTime(s.scheduled_at)}
+                            </p>
                           </div>
-                          <span
-                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
-                              o.status === 'success'
-                                ? 'bg-emerald-500/15 text-emerald-300'
-                                : o.status === 'failed'
-                                  ? 'bg-rose-500/15 text-rose-300'
-                                  : 'bg-amber-500/15 text-amber-300'
-                            }`}
-                          >
-                            {o.status}
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#25f4ee]/20 text-[#25f4ee] shrink-0">
+                            {s.status === 'running' ? 'Đang chạy' : 'Chờ giờ'}
                           </span>
                         </div>
-                      );
-                    })}
-                  </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {recent.length === 0 && postSchedules.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-white/10 bg-white/[0.02] px-3 py-3 text-center text-[11.5px] text-zinc-400">
+                      Bài này chưa từng đặt đơn buff nào.
+                    </div>
+                  ) : (
+                    recent.length > 0 && (
+                      <div className="rounded-xl border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden max-h-48 overflow-y-auto">
+                        {recent.map((o) => {
+                          const badge = serviceBadgeLabel(o);
+                          return (
+                            <div key={o.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-[11.5px] text-zinc-200 truncate flex items-center gap-1.5">
+                                  {badge && (
+                                    <span className="px-1.5 py-0.5 rounded bg-[#25f4ee]/15 text-[#25f4ee] text-[10px] font-bold shrink-0">
+                                      {badge}
+                                    </span>
+                                  )}
+                                  <span className="truncate font-semibold">
+                                    {o.quantity.toLocaleString('vi-VN')} lượt · {formatVnd(o.total_price)}
+                                  </span>
+                                  <span className="text-zinc-500 text-[10.5px] truncate">
+                                    ({shortServerName(o.service_name)})
+                                  </span>
+                                </p>
+                                <p className="text-[10.5px] text-zinc-500">
+                                  {formatDateTime(o.created_at)}
+                                  {o.remote_order_id ? ` · Mã đơn #${o.remote_order_id}` : ''}
+                                  {o.message ? ` · ${o.message}` : ''}
+                                </p>
+                              </div>
+                              <span
+                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                                  o.status === 'success'
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : o.status === 'failed'
+                                      ? 'bg-rose-500/15 text-rose-300'
+                                      : 'bg-amber-500/15 text-amber-300'
+                                }`}
+                              >
+                                {o.status}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )
+                  )}
+                  <p className="text-[10.5px] text-zinc-500">
+                    Toàn bộ lịch sử buff của tất cả các bài xem tại tab <b>Buff tương tác</b>.
+                  </p>
                 </div>
               )}
 

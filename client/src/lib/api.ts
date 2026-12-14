@@ -103,6 +103,11 @@ export const api = {
   listTemplates: () => request<CaptionTemplate[]>('/api/templates'),
   createTemplate: (data: Partial<CaptionTemplate>) =>
     request<CaptionTemplate>('/api/templates', { method: 'POST', body: JSON.stringify(data) }),
+  bulkCreateTemplates: (data: { text: string; category?: string; extraTags?: string }) =>
+    request<{ ok: boolean; count: number; templates: CaptionTemplate[] }>('/api/templates/bulk', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
   updateTemplate: (id: string, data: Partial<CaptionTemplate>) =>
     request<CaptionTemplate>(`/api/templates/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteTemplate: (id: string) => request<{ ok: boolean }>(`/api/templates/${id}`, { method: 'DELETE' }),
@@ -167,13 +172,15 @@ export const api = {
   }) => request<AppSettings>('/api/buff/config', { method: 'POST', body: JSON.stringify(data) }),
   listBuffOrders: (
     limit = 50,
-    opts: { status?: string; q?: string; offset?: number; servicePath?: string } = {}
+    opts: { status?: string; q?: string; offset?: number; servicePath?: string; postId?: string; targetUrl?: string } = {}
   ) => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (opts.status) params.set('status', opts.status);
     if (opts.q) params.set('q', opts.q);
     if (opts.offset) params.set('offset', String(opts.offset));
     if (opts.servicePath) params.set('servicePath', opts.servicePath);
+    if (opts.postId) params.set('postId', opts.postId);
+    if (opts.targetUrl) params.set('targetUrl', opts.targetUrl);
     return request<{
       orders: BuffOrderItem[];
       total: number;
@@ -198,9 +205,15 @@ export const api = {
   retryBuffOrder: (id: string) =>
     request<{ ok: boolean; order: BuffOrderItem }>(`/api/buff/orders/${id}/retry`, { method: 'POST' }),
   deleteBuffOrder: (id: string) => request<{ ok: boolean }>(`/api/buff/orders/${id}`, { method: 'DELETE' }),
-  listBuffSchedules: (limit = 100, status = '') => {
+  listBuffSchedules: (
+    limit = 100,
+    status = '',
+    opts: { postId?: string; targetUrl?: string } = {}
+  ) => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (status) params.set('status', status);
+    if (opts.postId) params.set('postId', opts.postId);
+    if (opts.targetUrl) params.set('targetUrl', opts.targetUrl);
     return request<{ schedules: BuffScheduleItem[] }>(`/api/buff/schedules?${params.toString()}`);
   },
   createBuffSchedule: (payload: {

@@ -228,6 +228,7 @@ export default function App() {
         {activeTab === 'composer' && (
           <ComposerPage
             accounts={accounts}
+            tracks={tracks}
             templates={templates}
             onCreated={refreshAll}
             onNavigate={setActiveTab}

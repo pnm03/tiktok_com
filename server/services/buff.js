@@ -3,6 +3,7 @@ import { chromium } from 'playwright-core';
 import { dbApi } from '../db.js';
 import { BUFF_DIR, ensureDataDirs } from '../utils/paths.js';
 import { eventBus } from './events.js';
+import { syncAccountEngagement } from './tiktok.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -697,11 +698,101 @@ export async function checkTikTokUrlPublic(rawUrl) {
   }
 }
 
-export async function placeOrder({ url, mapId, quantity, postId = null, note = '', servicePath = '' }) {
+function extractItemId(url) {
+  const m = String(url || '').match(/\/(?:video|photo)\/(\d+)/);
+  return m ? m[1] : '';
+}
+
+/**
+ * Kiểm tra thật chuẩn đúng link trước khi bắn đơn buff:
+ * 1) Nếu buff từ 1 bài đăng cụ thể (postId): tự khớp lại link trong DB, kiểm tra tiêu đề trên kênh & tiêu đề live trên TikTok;
+ *    nếu phát hiện đang trỏ nhầm sang bài cũ thì tự quét lại kênh để lấy đúng link mới, không tìm được thì CHẶN luôn để không buff nhầm.
+ * 2) Kiểm tra link đã công khai thật chưa (hết chờ duyệt / không phải 404).
+ */
+export async function verifyAndResolveOrderTarget(rawUrl, postId = null, checkFn = checkTikTokUrlPublic) {
+  let target = normalizeTargetUrl(rawUrl);
+  let post = postId ? dbApi.getPost(postId) : null;
+  let syncedLive = false;
+
+  if (post && post.account_id) {
+    dbApi.repairPostLinksForAccount(post.account_id);
+    const repaired = dbApi.getPost(post.id);
+    if (
+      repaired?.tiktok_url &&
+      (repaired.tiktok_url.includes('/video/') || repaired.tiktok_url.includes('/photo/')) &&
+      repaired.tiktok_url !== post.tiktok_url
+    ) {
+      post = repaired;
+      target = normalizeTargetUrl(repaired.tiktok_url);
+      eventBus.broadcast('post:updated', repaired);
+    } else if (!target && repaired?.tiktok_url) {
+      target = normalizeTargetUrl(repaired.tiktok_url);
+    }
+
+    // Kiểm tra trong bảng channel_videos xem itemId này có bị thuộc về 1 bài khác tiêu đề không
+    const itemId = extractItemId(target);
+    if (itemId) {
+      const cv = dbApi.raw
+        .prepare('SELECT title FROM channel_videos WHERE account_id = ? AND item_id = ?')
+        .get(post.account_id, itemId);
+      if (cv?.title && !dbApi.doesTitleMatchPost(post, cv.title)) {
+        await syncAccountEngagement(post.account_id).catch(() => null);
+        syncedLive = true;
+        const fresh = dbApi.getPost(post.id);
+        if (fresh?.tiktok_url && fresh.tiktok_url !== target) {
+          post = fresh;
+          target = normalizeTargetUrl(fresh.tiktok_url);
+          eventBus.broadcast('post:updated', fresh);
+        }
+      }
+    }
+  }
+
+  if (!target || !/^https?:\/\//i.test(target)) {
+    throw new Error('Link video không hợp lệ hoặc bài mới chưa lấy được link công khai.');
+  }
+
+  let pubCheck = await checkFn(target);
+  if (pubCheck.status === 'not_public') {
+    throw new Error(
+      'Link video này chưa công khai hoặc đang chờ TikTok duyệt — đã chặn buff ngay để không mất tiền! Hãy đợi vài phút hoặc chọn Hẹn giờ buff.'
+    );
+  }
+
+  if (post && pubCheck.status === 'public' && pubCheck.title && !dbApi.doesTitleMatchPost(post, pubCheck.title)) {
+    if (!syncedLive && post.account_id) {
+      await syncAccountEngagement(post.account_id).catch(() => null);
+      syncedLive = true;
+      const fresh = dbApi.getPost(post.id);
+      if (fresh?.tiktok_url && normalizeTargetUrl(fresh.tiktok_url) !== target) {
+        const candidate = normalizeTargetUrl(fresh.tiktok_url);
+        const recheck = await checkFn(candidate);
+        if (recheck.status === 'not_public') {
+          throw new Error(
+            'Đã tìm thấy link bài mới nhưng video đang chờ TikTok duyệt chưa công khai — hãy đợi vài phút rồi buff lại.'
+          );
+        }
+        if (!recheck.title || dbApi.doesTitleMatchPost(fresh, recheck.title)) {
+          eventBus.broadcast('post:updated', fresh);
+          return candidate;
+        }
+      }
+    }
+    throw new Error(
+      `Link hiện tại đang trỏ nhầm sang bài khác ("${pubCheck.title.slice(0, 45)}...") — đã chặn không buff để tránh buff nhầm bài cũ! Hãy bấm "Cập nhật Tym & Cmt" để lấy đúng link bài mới.`
+    );
+  }
+
+  return target;
+}
+
+export async function placeOrder({ url, mapId, quantity, postId = null, note = '', servicePath = '', skipVerify = false }) {
   return enqueue(async () => {
     // Đơn mới tới thì huỷ hẹn tự đóng (nếu có) — trình duyệt phải sống suốt phiên làm việc.
     cancelAutoClose();
-    const target = normalizeTargetUrl(url);
+    const target = skipVerify
+      ? normalizeTargetUrl(url)
+      : await verifyAndResolveOrderTarget(url, postId);
     if (!target || !/^https?:\/\//i.test(target)) throw new Error('Link video không hợp lệ.');
 
     const numericMapId = Number(mapId);

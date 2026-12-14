@@ -350,8 +350,43 @@ function extractItemIdFromUrl(url) {
   return m ? m[1] : '';
 }
 
+function buildPostOrUrlFilter(options = {}, where = [], params = []) {
+  const postId = String(options.postId || '').trim();
+  const targetUrl = String(options.targetUrl || '').trim();
+  const itemId = extractItemIdFromUrl(targetUrl);
+  if (postId && targetUrl) {
+    if (itemId) {
+      where.push('(post_id = ? OR target_url LIKE ?)');
+      params.push(postId, `%/${itemId}%`);
+    } else {
+      where.push('(post_id = ? OR target_url = ?)');
+      params.push(postId, targetUrl);
+    }
+  } else if (postId) {
+    where.push('post_id = ?');
+    params.push(postId);
+  } else if (targetUrl) {
+    if (itemId) {
+      where.push('target_url LIKE ?');
+      params.push(`%/${itemId}%`);
+    } else {
+      where.push('target_url = ?');
+      params.push(targetUrl);
+    }
+  }
+}
+
 export const dbApi = {
   raw: db,
+
+  doesTitleMatchPost(post, liveTitle) {
+    if (!post) return true;
+    const keys = getPostMatchKeys(post);
+    if (keys.length === 0) return true;
+    const normLive = normalizeCompareText(liveTitle || '');
+    if (!normLive) return true;
+    return keys.some((k) => normLive.includes(k) || k.includes(normLive.slice(0, 12)));
+  },
 
   // Buff (web tang like / view xu huong)
   listBuffOrders(limit = 50, options = {}) {
@@ -370,6 +405,7 @@ export const dbApi = {
       where.push('service_path = ?');
       params.push(servicePath);
     }
+    buildPostOrUrlFilter(options, where, params);
     if (q) {
       where.push("(target_url LIKE ? OR service_name LIKE ? OR IFNULL(service_title, '') LIKE ? OR IFNULL(remote_order_id, '') LIKE ?)");
       params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
@@ -394,6 +430,7 @@ export const dbApi = {
       where.push('service_path = ?');
       params.push(servicePath);
     }
+    buildPostOrUrlFilter(options, where, params);
     if (q) {
       where.push("(target_url LIKE ? OR service_name LIKE ? OR IFNULL(service_title, '') LIKE ? OR IFNULL(remote_order_id, '') LIKE ?)");
       params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
@@ -469,6 +506,7 @@ export const dbApi = {
       where.push('status = ?');
       params.push(status);
     }
+    buildPostOrUrlFilter(options, where, params);
     const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
     params.push(lim);
     return db

@@ -11,6 +11,7 @@ import {
   Clock,
   CloudUpload,
   Copy,
+  Dices,
   ExternalLink,
   Eye,
   FileText,
@@ -22,6 +23,7 @@ import {
   Loader2,
   MessageCircle,
   Music,
+  Plus,
   RefreshCw,
   Send,
   Shield,
@@ -36,6 +38,7 @@ import {
 import {
   FALLBACK_BUFF_SERVICES,
   formatVnd,
+  randomBuffQty,
   serverDisplayLabel,
 } from '../components/BuffModal';
 import { MusicPickerModal } from '../components/MusicPickerModal';
@@ -47,6 +50,7 @@ import type {
   CaptionTemplate,
   EngagementResponse,
   MusicConfig,
+  MusicTrack,
   NavTab,
   PostBuffConfig,
   SlideshowConfig,
@@ -55,13 +59,58 @@ import type {
 
 interface ComposerPageProps {
   accounts: AccountItem[];
+  tracks: MusicTrack[];
   templates: CaptionTemplate[];
   onCreated: () => void;
   onNavigate: (tab: NavTab) => void;
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
 }
 
-const SALES_HASHTAGS = ['#xuhuong', '#tiktokshop', '#review', '#dealhoi', '#fyp', '#muasam', '#hangtot', '#viral'];
+const SALES_HASHTAGS = [
+  '#viral',
+  '#xuhuong',
+  '#fyp',
+  '#trending',
+  '#xuhuongtiktok',
+  '#tiktokvietnam',
+  '#meohay',
+  '#hanoi',
+  '#tiktokshop',
+  '#review',
+];
+
+const RANDOM_TIKTOK_SONGS = [
+  { title: 'PHÓNG ZÌN ZÌN', artist: 'tlinh x Low G' },
+  { title: 'KHÔNG ĐAU NỮA RỒI', artist: '52Hz x Châu Bùi x Orange' },
+  { title: 'Em Không Sai, Chúng Ta Sai', artist: 'ERIK' },
+  { title: 'Bắt Cóc Con Tim', artist: 'Lou Hoàng' },
+  { title: 'Ngáo Ngơ', artist: 'HIEUTHUHAI, Atus, Jsol, Erik' },
+  { title: 'Hào Quang', artist: 'RHYDER, Dương Domic, Pháp Kiều' },
+  { title: 'Đừng Làm Trái Tim Anh Đau', artist: 'Sơn Tùng M-TP' },
+  { title: 'Chăm Hoa', artist: 'MONO' },
+  { title: 'Cắt Đôi Nỗi Sầu', artist: 'Tăng Duy Tân' },
+  { title: 'Mộng Yu', artist: 'AMEE x MCK' },
+  { title: 'Thủy Triều', artist: 'Quang Hùng MasterD' },
+  { title: 'Trói Em Lại', artist: 'Quang Hùng MasterD' },
+  { title: 'Từng Quen', artist: 'Wren Evans' },
+  { title: 'Sau Lời Từ Khước', artist: 'Phan Mạnh Quỳnh' },
+  { title: 'Bầu Trời Mới', artist: 'Da LAB ft. Minh Tốc & Lam' },
+  { title: 'Nâng Chén Tiêu Sầu', artist: 'Bích Phương' },
+  { title: 'Không Thể Say', artist: 'HIEUTHUHAI' },
+  { title: 'Exit Sign', artist: 'HIEUTHUHAI' },
+];
+
+const RANDOM_ONLINE_QUERIES = [
+  'HIEUTHUHAI',
+  'Quang Hùng MasterD',
+  'Sơn Tùng M-TP',
+  'Tăng Duy Tân',
+  'Lou Hoàng',
+  'tlinh',
+  'ERIK',
+  'Wren Evans',
+  'MONO',
+];
 
 function toLocalDatetimeInput(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -70,6 +119,7 @@ function toLocalDatetimeInput(date: Date): string {
 
 export const ComposerPage: React.FC<ComposerPageProps> = ({
   accounts,
+  tracks,
   templates,
   onCreated,
   onNavigate,
@@ -89,6 +139,7 @@ export const ComposerPage: React.FC<ComposerPageProps> = ({
 
   // Music
   const [musicModalOpen, setMusicModalOpen] = useState(false);
+  const [randomizingMusic, setRandomizingMusic] = useState(false);
   const [musicMode, setMusicMode] = useState<'none' | 'local_mix' | 'online_mix' | 'tiktok_sound'>('none');
   const [musicConfig, setMusicConfig] = useState<MusicConfig>({
     startSec: 0,
@@ -98,8 +149,12 @@ export const ComposerPage: React.FC<ComposerPageProps> = ({
 
   // Caption & Hashtags
   const [captionRaw, setCaptionRaw] = useState('');
-  const [hashtags, setHashtags] = useState('#xuhuong #tiktokshop #fyp');
+  const [hashtags, setHashtags] = useState('#viral #xuhuong #fyp');
   const [spintaxSamples, setSpintaxSamples] = useState<string[]>([]);
+  const [bulkTplOpen, setBulkTplOpen] = useState(false);
+  const [bulkTplText, setBulkTplText] = useState('');
+  const [bulkTplExtraTags, setBulkTplExtraTags] = useState('#viral #xuhuong #fyp #tiktokvietnam');
+  const [savingBulkTpl, setSavingBulkTpl] = useState(false);
 
   // Accounts & Schedule
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
@@ -305,6 +360,136 @@ export const ComposerPage: React.FC<ComposerPageProps> = ({
       setSpintaxSamples(res.variants);
     } catch {
       // ignore
+    }
+  };
+
+  const handleRandomMusic = async () => {
+    if (randomizingMusic) return;
+    setRandomizingMusic(true);
+    setRenderedPreviewUrl(null);
+    const isPhotoCarousel =
+      mediaType === 'images' && (slideshowConfig.imageMode || 'photo_carousel') === 'photo_carousel';
+    const currentTitle = (musicConfig.title || musicConfig.tiktokKeyword || '').toLowerCase();
+
+    try {
+      // Nếu có Kho nhạc cá nhân và đang đăng video/slideshow FFmpeg (hoặc 50% ngẫu nhiên), ưu tiên lấy từ Kho nhạc
+      if (!isPhotoCarousel && tracks.length > 0 && Math.random() < 0.65) {
+        const pool = tracks.filter((t) => t.title.toLowerCase() !== currentTitle);
+        const picked = (pool.length > 0 ? pool : tracks)[Math.floor(Math.random() * (pool.length || tracks.length))];
+        setMusicMode('local_mix');
+        setMusicConfig({
+          trackId: picked.id,
+          title: picked.title,
+          artist: picked.artist,
+          artworkUrl: picked.artwork_url,
+          filePath: picked.file_path,
+          startSec: 0,
+          originalVolume: 1.0,
+          musicVolume: mediaType === 'images' ? 0.85 : 0.4,
+        });
+        onToast('success', `🎲 Đã chọn nhạc ngẫu nhiên từ kho: "${picked.title}"`);
+        return;
+      }
+
+      // Tìm ngẫu nhiên bài hit V-Pop trực tuyến để có cả ảnh bìa + nghe thử 30s
+      const q = RANDOM_ONLINE_QUERIES[Math.floor(Math.random() * RANDOM_ONLINE_QUERIES.length)];
+      const results = await api.searchOnlineMusic(q, 'all').catch(() => []);
+      const filtered = results.filter((r) => r.title.toLowerCase() !== currentTitle);
+      if (filtered.length > 0) {
+        const item = filtered[Math.floor(Math.random() * Math.min(8, filtered.length))];
+        if (isPhotoCarousel) {
+          setMusicMode('tiktok_sound');
+          setMusicConfig({
+            title: item.title,
+            artist: item.artist,
+            artworkUrl: item.artworkUrl,
+            previewUrl: item.previewUrl,
+            tiktokKeyword: `${item.title} ${item.artist}`.trim(),
+          });
+        } else {
+          setMusicMode('online_mix');
+          setMusicConfig({
+            title: item.title,
+            artist: item.artist,
+            artworkUrl: item.artworkUrl,
+            previewUrl: item.previewUrl,
+            source: item.source,
+            startSec: 0,
+            originalVolume: 1.0,
+            musicVolume: mediaType === 'images' ? 0.85 : 0.4,
+          });
+        }
+        onToast('success', `🎲 Đã random nhạc: "${item.title} - ${item.artist}"`);
+        return;
+      }
+
+      // Fallback tức thì từ danh sách bài hit TikTok Việt Nam
+      const fallbackPool = RANDOM_TIKTOK_SONGS.filter((s) => s.title.toLowerCase() !== currentTitle);
+      const song =
+        (fallbackPool.length > 0 ? fallbackPool : RANDOM_TIKTOK_SONGS)[
+          Math.floor(Math.random() * (fallbackPool.length || RANDOM_TIKTOK_SONGS.length))
+        ];
+      setMusicMode('tiktok_sound');
+      setMusicConfig({
+        title: song.title,
+        artist: song.artist,
+        tiktokKeyword: song.title,
+      });
+      onToast('success', `🎲 Đã random nhạc TikTok: "${song.title}"`);
+    } finally {
+      setRandomizingMusic(false);
+    }
+  };
+
+  const applyViralTags = (baseTags: string) => {
+    const viralExtras = ['#viral', '#xuhuong', '#fyp', '#trending'];
+    const existing = new Set(
+      (baseTags.match(/#[\p{L}\p{N}_]+/gu) || []).map((t) => t.toLowerCase())
+    );
+    const additions = viralExtras.filter((t) => !existing.has(t.toLowerCase()));
+    return `${baseTags.trim()} ${additions.join(' ')}`.trim();
+  };
+
+  const handleRandomTemplate = () => {
+    if (templates.length === 0) {
+      onToast('info', 'Chưa có mẫu caption nào — bấm "+ Nhập nhanh nhiều mẫu" để dán danh sách mẫu vào.');
+      setBulkTplOpen(true);
+      return;
+    }
+    const pool = templates.filter((t) => t.caption.trim() !== captionRaw.trim());
+    const chosen = (pool.length > 0 ? pool : templates)[Math.floor(Math.random() * (pool.length || templates.length))];
+    setCaptionRaw(chosen.caption);
+    if (chosen.hashtags) {
+      setHashtags(applyViralTags(chosen.hashtags));
+    }
+    onToast('success', `🎲 Đã chọn mẫu ngẫu nhiên: "${chosen.name}"`);
+  };
+
+  const handleSaveBulkTemplates = async () => {
+    if (!bulkTplText.trim()) {
+      onToast('error', 'Vui lòng dán ít nhất 1 dòng mẫu kèm hashtag.');
+      return;
+    }
+    setSavingBulkTpl(true);
+    try {
+      const res = await api.bulkCreateTemplates({
+        text: bulkTplText,
+        category: 'Mẫu nhanh',
+        extraTags: bulkTplExtraTags,
+      });
+      onToast('success', `Đã lưu ${res.count} mẫu caption (kèm tag viral) vào Kho!`);
+      setBulkTplText('');
+      setBulkTplOpen(false);
+      onCreated();
+      if (res.templates?.[0]) {
+        const picked = res.templates[Math.floor(Math.random() * res.templates.length)];
+        setCaptionRaw(picked.caption);
+        if (picked.hashtags) setHashtags(picked.hashtags);
+      }
+    } catch (err: any) {
+      onToast('error', err?.message || 'Lưu mẫu thất bại.');
+    } finally {
+      setSavingBulkTpl(false);
     }
   };
 
@@ -941,14 +1126,25 @@ export const ComposerPage: React.FC<ComposerPageProps> = ({
               </span>
               Nhạc nền & Âm thanh
             </h3>
-            <button
-              type="button"
-              onClick={() => setMusicModalOpen(true)}
-              className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#fe2c55] to-[#ff4d79] text-white text-xs font-bold flex items-center gap-1.5 hover:opacity-95 shadow-md shadow-[#fe2c55]/20 cursor-pointer"
-            >
-              <Music className="w-3.5 h-3.5" />
-              {musicMode === 'none' ? 'Tìm & Chọn Nhạc ngay' : 'Đổi bài nhạc khác'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={randomizingMusic}
+                onClick={handleRandomMusic}
+                className="px-3.5 py-2 rounded-xl bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/35 text-purple-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {randomizingMusic ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Dices className="w-3.5 h-3.5" />}
+                Random nhạc
+              </button>
+              <button
+                type="button"
+                onClick={() => setMusicModalOpen(true)}
+                className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#fe2c55] to-[#ff4d79] text-white text-xs font-bold flex items-center gap-1.5 hover:opacity-95 shadow-md shadow-[#fe2c55]/20 cursor-pointer"
+              >
+                <Music className="w-3.5 h-3.5" />
+                {musicMode === 'none' ? 'Tìm & Chọn Nhạc ngay' : 'Đổi bài nhạc khác'}
+              </button>
+            </div>
           </div>
 
           {musicMode === 'none' ? (
@@ -1098,28 +1294,88 @@ export const ComposerPage: React.FC<ComposerPageProps> = ({
               </span>
               Caption bán hàng & Hashtag
             </h3>
-            {templates.length > 0 && (
-              <select
-                defaultValue=""
-                onChange={(e) => {
-                  const tpl = templates.find((t) => t.id === e.target.value);
-                  if (tpl) {
-                    setCaptionRaw(tpl.caption);
-                    if (tpl.hashtags) setHashtags(tpl.hashtags);
-                  }
-                  e.target.value = '';
-                }}
-                className="px-3 py-1.5 rounded-lg bg-white/[0.05] border border-white/10 text-xs text-zinc-200 cursor-pointer"
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleRandomTemplate}
+                className="px-3 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/35 text-purple-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
-                <option value="">✨ Chèn từ Mẫu Caption có sẵn...</option>
-                {templates.map((t) => (
-                  <option key={t.id} value={t.id} className="bg-zinc-900">
-                    [{t.category}] {t.name}
-                  </option>
-                ))}
-              </select>
-            )}
+                <Dices className="w-3.5 h-3.5" /> Random mẫu
+              </button>
+              <button
+                type="button"
+                onClick={() => setBulkTplOpen((o) => !o)}
+                className="px-3 py-1.5 rounded-lg bg-[#25f4ee]/15 hover:bg-[#25f4ee]/25 border border-[#25f4ee]/30 text-[#25f4ee] text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" /> Nhập nhanh nhiều mẫu
+              </button>
+              {templates.length > 0 && (
+                <select
+                  defaultValue=""
+                  onChange={(e) => {
+                    const tpl = templates.find((t) => t.id === e.target.value);
+                    if (tpl) {
+                      setCaptionRaw(tpl.caption);
+                      if (tpl.hashtags) setHashtags(applyViralTags(tpl.hashtags));
+                    }
+                    e.target.value = '';
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.05] border border-white/10 text-xs text-zinc-200 cursor-pointer max-w-[240px]"
+                >
+                  <option value="">✨ Chọn từ {templates.length} mẫu có sẵn...</option>
+                  {templates.map((t) => (
+                    <option key={t.id} value={t.id} className="bg-zinc-900">
+                      [{t.category}] {t.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
           </div>
+
+          {bulkTplOpen && (
+            <div className="rounded-xl bg-white/[0.03] border border-[#25f4ee]/30 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-[#25f4ee]">
+                  Dán danh sách mẫu Caption (mỗi dòng 1 mẫu, tự động tách #hashtag cuối dòng)
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setBulkTplOpen(false)}
+                  className="text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <textarea
+                rows={5}
+                value={bulkTplText}
+                onChange={(e) => setBulkTplText(e.target.value)}
+                placeholder={'Mỗi dòng 1 mẫu kèm tag, ví dụ:\nTIÊU ĐỀ MẪU 1 #tag1 #tag2 #xuhuong\nTIÊU ĐỀ MẪU 2 #tag1 #meohay'}
+                className="w-full px-3 py-2 rounded-xl bg-[#0b0b0e] border border-white/10 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#25f4ee] resize-y"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-1 min-w-[220px]">
+                  <span className="text-[11px] text-zinc-400 shrink-0">Tự nối thêm tag:</span>
+                  <input
+                    type="text"
+                    value={bulkTplExtraTags}
+                    onChange={(e) => setBulkTplExtraTags(e.target.value)}
+                    className="flex-1 px-2.5 py-1 rounded-lg bg-[#0b0b0e] border border-white/10 text-xs text-[#25f4ee]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={savingBulkTpl}
+                  onClick={handleSaveBulkTemplates}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#25f4ee] text-black text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {savingBulkTpl ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                  Lưu tất cả mẫu vào Kho
+                </button>
+              </div>
+            </div>
+          )}
 
           <div>
             <textarea
@@ -1174,7 +1430,14 @@ export const ComposerPage: React.FC<ComposerPageProps> = ({
               placeholder="#xuhuong #tiktokshop #review"
               className="w-full px-4 py-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-sm text-[#25f4ee] placeholder-zinc-500 focus:outline-none focus:border-[#25f4ee]"
             />
-            <div className="flex flex-wrap gap-1.5 mt-2">
+            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+              <button
+                type="button"
+                onClick={() => setHashtags((prev) => applyViralTags(prev))}
+                className="px-2.5 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 text-[11px] font-bold text-emerald-300 border border-emerald-500/30 cursor-pointer"
+              >
+                + Bộ tag Viral
+              </button>
               {SALES_HASHTAGS.map((tag) => (
                 <button
                   key={tag}
@@ -1593,6 +1856,17 @@ export const ComposerPage: React.FC<ComposerPageProps> = ({
                                 {v.toLocaleString('vi-VN')}
                               </button>
                             ))}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAutoBuffQty(
+                                  randomBuffQty(selectedAutoBuffMap?.min || 1, selectedAutoBuffMap?.max || 1000000)
+                                )
+                              }
+                              className="px-2 py-0.5 rounded-md bg-purple-500/20 hover:bg-purple-500/30 border border-purple-500/35 text-purple-200 text-[10.5px] font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Dices className="w-3 h-3" /> Random (3.5k–4.2k)
+                            </button>
                           </div>
                         </div>
 
