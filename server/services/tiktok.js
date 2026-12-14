@@ -206,6 +206,12 @@ export function isAccountBrowserOpen(accountId) {
   return activeContexts.has(accountId);
 }
 
+export async function closeAllAccountBrowsers() {
+  const entries = Array.from(activeContexts.entries());
+  activeContexts.clear();
+  await Promise.allSettled(entries.map(([, ctx]) => ctx.close().catch(() => {})));
+}
+
 export async function openLoginBrowser(accountId) {
   const account = dbApi.getAccount(accountId);
   if (!account) throw new Error('Không tìm thấy tài khoản');
@@ -799,50 +805,109 @@ async function applyTikTokNativeSchedule(root, scheduledIso, onStep) {
   }
 }
 
-async function waitForAllPhotosUploaded(root, page, expectedCount, tracker, timeoutMs, onStep) {
+export async function waitForAllPhotosUploaded(
+  root,
+  page,
+  expectedCount,
+  tracker,
+  timeoutMs,
+  onStep,
+  { progressStep = 68, doneStep = 70, finalCheck = false } = {}
+) {
   const deadline = Date.now() + Math.max(30000, timeoutMs);
   let consecutiveReady = 0;
   let lastLoggedCount = -1;
+  let currentRoot = root;
 
   while (Date.now() < deadline) {
-    await dismissTikTokPopups(root, page);
+    if (currentRoot?.isDetached?.()) {
+      currentRoot = await findWorkingFrame(page);
+    }
+    await dismissTikTokPopups(currentRoot, page);
 
-    const state = await root
-      .evaluate((rootEl) => {
-        const doc = rootEl.ownerDocument || document;
+    const state = await currentRoot
+      .evaluate(() => {
+        const doc = document;
         const bodyText = (doc.body ? doc.body.innerText : '') || '';
 
-        // 1. Check TikTok Studio's photo counter badge (e.g. "3/35" or "2 / 35")
-        let trayCount = null;
-        const trayMatches = Array.from(bodyText.matchAll(/\b(\d{1,2})\s*\/\s*35\b/g));
-        for (const m of trayMatches) {
-          const n = Number(m[1]);
-          if (n >= 0 && n <= 35) {
-            trayCount = trayCount === null ? n : Math.max(trayCount, n);
+        // 1. Detect TikTok Studio's explicit uploaded photo count across UI versions:
+        //    - Vietnamese Photo Post UI: "Đã tải lên 4 ảnh. Hãy kéo và thả để sắp xếp lại."
+        //    - English Photo Post UI: "4 photos uploaded" / "1 photo uploaded" / "Uploaded 4 photos"
+        //    - Counter badge UI: "4/35" or "4 / 35"
+        let explicitCount = null;
+        const recordCount = (val) => {
+          const n = Number(val);
+          if (Number.isFinite(n) && n >= 0 && n <= 35) {
+            explicitCount = explicitCount === null ? n : Math.max(explicitCount, n);
           }
+        };
+
+        for (const m of bodyText.matchAll(/Đã tải lên\s+(\d{1,2})\s*(?:\/\s*\d{1,2}\s*)?ảnh/gi)) {
+          recordCount(m[1]);
+        }
+        for (const m of bodyText.matchAll(
+          /\b(\d{1,2})\s+photos?\s+uploaded\b|\buploaded\s+(\d{1,2})\s+photos?\b/gi
+        )) {
+          recordCount(m[1] || m[2]);
+        }
+        for (const m of bodyText.matchAll(/\b(\d{1,2})\s*\/\s*35\b/g)) {
+          recordCount(m[1]);
         }
 
-        // 2. Check visible uploading text / progress bars / loading masks on photo cards
-        const hasUploadingText = /\b(Uploading|Đang tải lên|Đang xử lý ảnh)\b|\b\d{1,2}%/i.test(bodyText);
+        // 2. Check visible uploading text / progress bars / loading masks on individual photo cards
+        //    (Ignore large page containers and caption editors so user text containing "%" never false-triggers)
+        const cardStatusParts = [];
+        const statusCandidates = Array.from(
+          doc.querySelectorAll(
+            '[role="progressbar"], [class*="upload" i], [class*="photo" i], [class*="image-card" i], [class*="media-card" i], [class*="loading" i]'
+          )
+        );
+        for (const el of statusCandidates) {
+          const rect = el.getBoundingClientRect();
+          if (
+            rect.width <= 0 ||
+            rect.height <= 0 ||
+            rect.width > 360 ||
+            rect.height > 400 ||
+            el.closest('[contenteditable="true"], .public-DraftEditor-content') ||
+            el.querySelector('[contenteditable="true"], .public-DraftEditor-content')
+          ) {
+            continue;
+          }
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+          cardStatusParts.push((el.innerText || el.textContent || '').trim());
+        }
+        const cardStatusText = cardStatusParts.join(' ');
+
+        const hasUploadingText =
+          /\b(Uploading|Đang tải lên|Đang xử lý ảnh)\b/i.test(cardStatusText || bodyText) ||
+          /\b(?:[1-9]?\d)\s*%/.test(cardStatusText);
+
         const progressEls = Array.from(
           doc.querySelectorAll(
-            '[role="progressbar"], [class*="uploading" i], [class*="upload-progress" i], [class*="loading-mask" i], [class*="image-loading" i], [class*="spin" i]'
+            '[role="progressbar"], [class*="uploading" i], [class*="upload-progress" i], [class*="loading-mask" i], [class*="image-loading" i]'
           )
         );
         const hasVisibleSpinner = progressEls.some((el) => {
           const rect = el.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) return false;
+          if (el.getAttribute('aria-valuenow') === '100') return false;
           const style = window.getComputedStyle(el);
           return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
         });
 
-        // 3. Count loaded thumbnail images (blob: or uploaded photo cards, excluding tiny avatar/icons < 44px)
+        // 3. Count rendered photo card thumbnails (excluding hidden/0x0 elements and avatars/icons)
         const imgs = Array.from(doc.querySelectorAll('img'));
         let loadedPhotoImgs = 0;
         let pendingBlobImgs = 0;
         for (const img of imgs) {
           const src = img.getAttribute('src') || '';
           const rect = img.getBoundingClientRect();
+          if (rect.width < 36 || rect.height < 36) continue;
+          const style = window.getComputedStyle(img);
+          if (style.display === 'none' || style.visibility === 'hidden') continue;
+
           const isCandidate =
             src.startsWith('blob:') ||
             (rect.width >= 48 && rect.height >= 48 && !/avatar|logo|icon/i.test(src + ' ' + (img.className || '')));
@@ -854,7 +919,23 @@ async function waitForAllPhotosUploaded(root, page, expectedCount, tracker, time
           }
         }
 
-        // 4. Check Post / Schedule / Draft button enabled state
+        if (loadedPhotoImgs === 0) {
+          const bgCards = Array.from(doc.querySelectorAll('[style*="background-image"]'));
+          for (const card of bgCards) {
+            const rect = card.getBoundingClientRect();
+            if (
+              rect.width >= 48 &&
+              rect.width <= 260 &&
+              rect.height >= 48 &&
+              rect.height <= 320 &&
+              !/avatar|logo|icon/i.test(card.className || '')
+            ) {
+              loadedPhotoImgs += 1;
+            }
+          }
+        }
+
+        // 4. Check Post / Schedule / Draft button enabled state (if currently rendered in DOM)
         const buttons = Array.from(doc.querySelectorAll('button'));
         const postBtn = buttons.find((b) => {
           const t = (b.textContent || '').trim();
@@ -864,40 +945,71 @@ async function waitForAllPhotosUploaded(root, page, expectedCount, tracker, time
             /^(Đăng|Post|Lên lịch|Schedule|Lưu bản nháp|Save draft)$/i.test(t)
           );
         });
+        const hasPostBtn = Boolean(postBtn);
         const postEnabled = Boolean(
           postBtn && !postBtn.disabled && postBtn.getAttribute('aria-disabled') !== 'true'
         );
 
         return {
-          trayCount,
+          explicitCount,
           loadedPhotoImgs,
           pendingBlobImgs,
           hasUploadingText,
           hasVisibleSpinner,
+          hasPostBtn,
           postEnabled,
         };
       })
       .catch(() => null);
 
     if (state) {
-      const detectedCount = state.trayCount !== null ? state.trayCount : state.loadedPhotoImgs;
-      if (detectedCount !== lastLoggedCount && detectedCount >= 0 && detectedCount < expectedCount) {
+      const now = Date.now();
+      if (tracker?.activeReqs) {
+        for (const [req, startedAt] of tracker.activeReqs.entries()) {
+          if (now - startedAt > 20000) {
+            tracker.activeReqs.delete(req);
+          }
+        }
+      }
+      const activeUploads = tracker?.activeReqs ? tracker.activeReqs.size : 0;
+      const sinceLastUploadEnd =
+        tracker?.lastUploadEndAt > 0 ? now - tracker.lastUploadEndAt : 99999;
+
+      const detectedCount =
+        state.explicitCount !== null ? state.explicitCount : state.loadedPhotoImgs;
+      if (
+        !finalCheck &&
+        detectedCount !== lastLoggedCount &&
+        detectedCount >= 0 &&
+        detectedCount < expectedCount
+      ) {
         lastLoggedCount = detectedCount;
         await onStep(
-          68,
+          progressStep,
           `Đang chờ TikTok Studio tải đủ ${expectedCount} ảnh (hiện đã lên ${Math.min(detectedCount, expectedCount)}/${expectedCount})...`
         );
       }
 
       const countSatisfied =
-        state.trayCount !== null ? state.trayCount >= expectedCount : state.loadedPhotoImgs >= expectedCount;
-      const networkQuiet = tracker.inFlight === 0 && Date.now() - tracker.lastEventAt >= 2200;
-      const uiClean = !state.hasUploadingText && !state.hasVisibleSpinner && state.pendingBlobImgs === 0;
+        state.explicitCount !== null
+          ? state.explicitCount >= expectedCount
+          : state.loadedPhotoImgs >= expectedCount;
+      const uiClean =
+        !state.hasUploadingText && !state.hasVisibleSpinner && state.pendingBlobImgs === 0;
+      const postReady = !state.hasPostBtn || state.postEnabled;
+      const networkQuiet =
+        activeUploads === 0 && (state.explicitCount !== null || sinceLastUploadEnd >= 1200);
 
-      if (countSatisfied && networkQuiet && uiClean && state.postEnabled) {
+      if (countSatisfied && uiClean && postReady && networkQuiet) {
         consecutiveReady += 1;
-        if (consecutiveReady >= 2) {
-          await onStep(70, `Đã tải xong đầy đủ ${expectedCount}/${expectedCount} ảnh lên TikTok Studio!`);
+        const requiredChecks = finalCheck ? 1 : 2;
+        if (consecutiveReady >= requiredChecks) {
+          await onStep(
+            doneStep,
+            finalCheck
+              ? `Kiểm tra trước khi đăng: đã đủ ${expectedCount}/${expectedCount} ảnh sẵn sàng!`
+              : `Đã tải xong đầy đủ ${expectedCount}/${expectedCount} ảnh lên TikTok Studio!`
+          );
           return true;
         }
       } else {
@@ -905,7 +1017,7 @@ async function waitForAllPhotosUploaded(root, page, expectedCount, tracker, time
       }
     }
 
-    await sleep(1500);
+    await sleep(1000);
   }
 
   throw new Error(
@@ -1140,37 +1252,48 @@ export async function publishPostOnTikTok({
       );
     }
 
-    const root = await findWorkingFrame(page);
+    let root = await findWorkingFrame(page);
 
     // Clean up any leftover unsaved draft banner & popups
     await discardUnsavedDraftBanner(root);
     await dismissTikTokPopups(root, page);
 
-    const photoUploadTracker = { inFlight: 0, finished: 0, lastEventAt: Date.now() };
+    const photoUploadTracker = {
+      activeReqs: new Map(),
+      finished: 0,
+      lastUploadEndAt: 0,
+    };
     const isPhotoUploadReq = (req) => {
       const m = req.method();
       if (m !== 'POST' && m !== 'PUT') return false;
       const u = req.url().toLowerCase();
+      if (
+        u.includes('mon.') ||
+        u.includes('mcs.') ||
+        u.includes('telemetry') ||
+        u.includes('/log') ||
+        u.includes('collect')
+      ) {
+        return false;
+      }
       return (
-        u.includes('upload') ||
         u.includes('tos-') ||
-        u.includes('vod') ||
         u.includes('imagex') ||
-        u.includes('ibyteimg') ||
-        u.includes('obyte')
+        u.includes('/upload/image') ||
+        u.includes('applyimageupload') ||
+        u.includes('commitimageupload')
       );
     };
     const onReqStart = (req) => {
       if (isPhotoUploadReq(req)) {
-        photoUploadTracker.inFlight += 1;
-        photoUploadTracker.lastEventAt = Date.now();
+        photoUploadTracker.activeReqs.set(req, Date.now());
       }
     };
     const onReqEnd = (req) => {
-      if (isPhotoUploadReq(req)) {
-        photoUploadTracker.inFlight = Math.max(0, photoUploadTracker.inFlight - 1);
+      if (photoUploadTracker.activeReqs.has(req)) {
+        photoUploadTracker.activeReqs.delete(req);
         photoUploadTracker.finished += 1;
-        photoUploadTracker.lastEventAt = Date.now();
+        photoUploadTracker.lastUploadEndAt = Date.now();
       }
     };
 
@@ -1190,7 +1313,7 @@ export async function publishPostOnTikTok({
       const imageInput = root.locator('input[type="file"][accept*="image"]').first();
       await imageInput.waitFor({ state: 'attached', timeout: 15000 });
       await onStep(64, `Đang tải ${imagePaths.length} ảnh cuộn ngang lên TikTok Studio...`);
-      photoUploadTracker.lastEventAt = Date.now();
+      photoUploadTracker.lastUploadEndAt = Date.now();
       await imageInput.setInputFiles(imagePaths);
     } else {
       const fileInput = root.locator('input[type="file"][accept*="video"], input[type="file"]').first();
@@ -1199,6 +1322,10 @@ export async function publishPostOnTikTok({
       await fileInput.setInputFiles(videoPath);
     }
 
+    // Re-resolve working frame in case TikTok Studio navigated to /tiktokstudio/upload/post/photo
+    await sleep(1200);
+    root = await findWorkingFrame(page);
+
     // Wait for editor to appear
     const captionEditor = root
       .locator(
@@ -1206,7 +1333,7 @@ export async function publishPostOnTikTok({
       )
       .first();
     await captionEditor.waitFor({ state: 'visible', timeout: uploadTimeoutMs });
-    await sleep(2500);
+    await sleep(1500);
 
     // Dismiss onboarding modals ("Bật kiểm tra nội dung tự động?", "Bổ sung tính năng chỉnh sửa mới", etc.)
     await dismissTikTokPopups(root, page);
@@ -1236,7 +1363,11 @@ export async function publishPostOnTikTok({
       }
     } else {
       await onStep(67, `Đang chờ TikTok Studio tải xong đầy đủ ${imagePaths.length} ảnh...`);
-      await waitForAllPhotosUploaded(root, page, imagePaths.length, photoUploadTracker, uploadTimeoutMs, onStep);
+      await waitForAllPhotosUploaded(root, page, imagePaths.length, photoUploadTracker, uploadTimeoutMs, onStep, {
+        progressStep: 68,
+        doneStep: 70,
+        finalCheck: false,
+      });
       await dismissTikTokPopups(root, page);
     }
 
@@ -1357,7 +1488,11 @@ export async function publishPostOnTikTok({
 
     // Final safety check for Photo Carousel: ensure all images are still 100% loaded & zero in-flight uploads right before clicking Post
     if (isPhotoCarousel) {
-      await waitForAllPhotosUploaded(root, page, imagePaths.length, photoUploadTracker, uploadTimeoutMs, onStep);
+      await waitForAllPhotosUploaded(root, page, imagePaths.length, photoUploadTracker, uploadTimeoutMs, onStep, {
+        progressStep: 85,
+        doneStep: 86,
+        finalCheck: true,
+      });
     }
 
     // Submit depending on post_mode

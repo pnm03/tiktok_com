@@ -13,6 +13,7 @@ import {
 import { closeBrowser as closeBuffBrowser } from './services/buff.js';
 import { eventBus } from './services/events.js';
 import { startScheduler, stopScheduler } from './services/scheduler.js';
+import { closeAllAccountBrowsers } from './services/tiktok.js';
 import { registerRestartHandler, startUpdateChecker, stopUpdateChecker } from './services/updater.js';
 import accountsRouter from './routes/accounts.js';
 import buffRouter from './routes/buff.js';
@@ -98,9 +99,10 @@ const server = app.listen(PORT, () => {
 function gracefulShutdown(exitCode = 0) {
   stopScheduler();
   stopUpdateChecker();
-  closeBuffBrowser().catch(() => {});
-  server.close(() => process.exit(exitCode));
-  setTimeout(() => process.exit(exitCode), 2500).unref();
+  Promise.allSettled([closeBuffBrowser(), closeAllAccountBrowsers()]).finally(() => {
+    server.close(() => process.exit(exitCode));
+  });
+  setTimeout(() => process.exit(exitCode), 3000).unref();
 }
 
 registerRestartHandler((code) => gracefulShutdown(code));
