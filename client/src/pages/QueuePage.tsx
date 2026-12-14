@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
   Check,
   CheckCircle,
+  CheckSquare,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -13,10 +14,12 @@ import {
   Heart,
   Image as ImageIcon,
   Link2,
+  Loader2,
   MessageCircle,
   Music,
   Play,
   RefreshCw,
+  Square,
   Terminal,
   Trash2,
   X,
@@ -30,7 +33,7 @@ import type { PostItem } from '../types';
 
 interface QueuePageProps {
   posts: PostItem[];
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
   onToast: (type: 'success' | 'error' | 'info', msg: string) => void;
 }
 
@@ -48,7 +51,31 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [previewVideo, setPreviewVideo] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [deleteTargetIds, setDeleteTargetIds] = useState<string[] | null>(null);
+  const [deleteOnTikTok, setDeleteOnTikTok] = useState(true);
+  const [deletingMode, setDeletingMode] = useState<'video' | 'schedule' | null>(null);
   const [buffTarget, setBuffTarget] = useState<{ url: string; postId: string | null; title?: string } | null>(null);
+
+  const isValidVideoLink = (url?: string | null) =>
+    Boolean(url && (url.includes('/video/') || url.includes('/photo/')));
+
+  // Keep selectedIds synced with existing posts
+  useEffect(() => {
+    const existing = new Set(posts.map((p) => p.id));
+    setSelectedIds((prev) => prev.filter((id) => existing.has(id)));
+  }, [posts]);
+
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await Promise.all([Promise.resolve(onRefresh()), new Promise((r) => setTimeout(r, 550))]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const copyText = async (text: string, idKey: string, toastMsg = 'Đã sao chép link bài đăng TikTok!') => {
     try {
@@ -86,6 +113,98 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
 
   const captchaPosts = useMemo(() => posts.filter((p) => p.status === 'waiting_captcha'), [posts]);
 
+  const selectableFilteredIds = useMemo(
+    () => filtered.filter((p) => p.status !== 'processing').map((p) => p.id),
+    [filtered]
+  );
+
+  const allFilteredSelected =
+    selectableFilteredIds.length > 0 && selectableFilteredIds.every((id) => selectedIds.includes(id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      const removeSet = new Set(selectableFilteredIds);
+      setSelectedIds((prev) => prev.filter((id) => !removeSet.has(id)));
+    } else {
+      setSelectedIds((prev) => [...new Set([...prev, ...selectableFilteredIds])]);
+    }
+  };
+
+  const deleteTargetPosts = useMemo(() => {
+    if (!deleteTargetIds) return [];
+    const set = new Set(deleteTargetIds);
+    return posts.filter((p) => set.has(p.id));
+  }, [deleteTargetIds, posts]);
+
+  const deleteStats = useMemo(() => {
+    const completedCount = deleteTargetPosts.filter((p) => p.status === 'completed').length;
+    const unpublishedCount = deleteTargetPosts.filter(
+      (p) => p.status !== 'completed' && p.status !== 'processing'
+    ).length;
+    return {
+      total: deleteTargetPosts.length,
+      completedCount,
+      unpublishedCount,
+      canDeleteSchedule: unpublishedCount > 0,
+    };
+  }, [deleteTargetPosts]);
+
+  const openDeletePopup = (ids: string[]) => {
+    const valid = ids.filter(Boolean);
+    if (valid.length === 0) return;
+    setDeleteOnTikTok(true);
+    setDeleteTargetIds(valid);
+  };
+
+  const executeBatchDelete = async (mode: 'video' | 'schedule') => {
+    if (!deleteTargetIds || deleteTargetIds.length === 0) return;
+    if (mode === 'schedule' && !deleteStats.canDeleteSchedule) {
+      onToast('info', 'Lịch này đã đăng lên kênh rồi — không thể xóa lịch đăng, hãy chọn "Xóa video"!');
+      return;
+    }
+
+    setDeletingMode(mode);
+    try {
+      const res = await api.batchDeletePosts({
+        ids: deleteTargetIds,
+        mode,
+        deleteRemote: mode === 'video' ? deleteOnTikTok : false,
+      });
+      if (mode === 'schedule') {
+        onToast(
+          'success',
+          `Đã xóa ${res.deletedCount} lịch đăng!${res.skippedCount ? ` (Bỏ qua ${res.skippedCount} bài đã đăng)` : ''}`
+        );
+      } else if (res.failed && res.failed.length > 0) {
+        onToast(
+          res.deletedCount > 0 ? 'info' : 'error',
+          res.deletedCount > 0
+            ? `Đã xóa ${res.deletedCount} video, còn ${res.failed.length} bài lỗi: ${res.failed[0].error}`
+            : res.failed[0].error
+        );
+      } else {
+        onToast(
+          'success',
+          `Đã xóa thành công ${res.deletedCount} video${deleteOnTikTok && deleteStats.completedCount > 0 ? ' (bao gồm xóa trên kênh TikTok)' : ''}!`
+        );
+      }
+      const deletedSet = new Set(res.deletedIds || []);
+      setSelectedIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+      if (!res.failed || res.failed.length === 0) {
+        setDeleteTargetIds(null);
+      }
+      await Promise.resolve(onRefresh());
+    } catch (err: any) {
+      onToast('error', err?.message || 'Xóa thất bại.');
+    } finally {
+      setDeletingMode(null);
+    }
+  };
+
   const handleAction = async (fn: () => Promise<any>, successMsg: string) => {
     try {
       await fn();
@@ -122,11 +241,12 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
             </button>
           )}
           <button
-            onClick={onRefresh}
-            className="px-3.5 py-2 rounded-xl bg-white/[0.05] hover:bg-white/10 border border-white/10 text-xs font-semibold text-zinc-200 flex items-center gap-2 cursor-pointer"
+            onClick={handleManualRefresh}
+            disabled={refreshing}
+            className="px-3.5 py-2 rounded-xl bg-white/[0.05] hover:bg-white/10 border border-white/10 text-xs font-semibold text-zinc-200 flex items-center gap-2 cursor-pointer disabled:opacity-70"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Làm mới
+            <RefreshCw className={`w-3.5 h-3.5 transition-transform ${refreshing ? 'animate-spin text-[#25f4ee]' : ''}`} />
+            {refreshing ? 'Đang làm mới...' : 'Làm mới'}
           </button>
         </div>
       </div>
@@ -163,21 +283,66 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
         </div>
       )}
 
-      {/* Filter Tabs */}
-      <div className="flex flex-wrap gap-2">
-        {FILTERS.map((f) => (
-          <button
-            key={f.id}
-            onClick={() => setFilter(f.id)}
-            className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-              filter === f.id
-                ? 'bg-white text-black'
-                : 'bg-white/[0.04] text-zinc-400 hover:text-white border border-white/[0.06]'
-            }`}
-          >
-            {f.label}
-          </button>
-        ))}
+      {/* Filter Tabs & Multi-Select Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap gap-2">
+          {FILTERS.map((f) => {
+            const count =
+              f.id === 'all'
+                ? posts.length
+                : f.id === 'active'
+                  ? posts.filter((p) => ['scheduled', 'queued', 'processing', 'waiting_captcha'].includes(p.status)).length
+                  : posts.filter((p) => p.status === f.id).length;
+            return (
+              <button
+                key={f.id}
+                onClick={() => setFilter(f.id)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+                  filter === f.id
+                    ? 'bg-white text-black'
+                    : 'bg-white/[0.04] text-zinc-400 hover:text-white border border-white/[0.06]'
+                }`}
+              >
+                {f.label}
+                <span
+                  className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-bold ${
+                    filter === f.id ? 'bg-black/15 text-black' : 'bg-white/[0.06] text-zinc-400'
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {selectableFilteredIds.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleSelectAllFiltered}
+              className="px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/10 border border-white/10 text-xs font-semibold text-zinc-200 flex items-center gap-1.5 cursor-pointer"
+            >
+              {allFilteredSelected ? (
+                <CheckSquare className="w-3.5 h-3.5 text-[#25f4ee]" />
+              ) : (
+                <Square className="w-3.5 h-3.5 text-zinc-400" />
+              )}
+              {allFilteredSelected ? 'Bỏ chọn tất cả' : `Chọn tất cả (${selectableFilteredIds.length})`}
+            </button>
+
+            {selectedIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => openDeletePopup(selectedIds)}
+                className="px-3.5 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-xs font-extrabold text-rose-300 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Xóa đã chọn ({selectedIds.length})
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Posts List */}
@@ -191,6 +356,8 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
         <div className="space-y-3">
           {filtered.map((post) => {
             const isExpanded = expandedId === post.id;
+            const isSelected = selectedIds.includes(post.id);
+            const hasValidLink = isValidVideoLink(post.tiktok_url);
             const modeLabel =
               post.post_mode === 'draft'
                 ? 'Lưu Bản nháp'
@@ -203,11 +370,22 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
             return (
               <div
                 key={post.id}
-                className="rounded-2xl bg-[#111116] border border-white/[0.07] hover:border-white/15 transition-all overflow-hidden"
+                className={`rounded-2xl bg-[#111116] border transition-all overflow-hidden ${
+                  isSelected ? 'border-[#25f4ee]/55 bg-[#25f4ee]/[0.03]' : 'border-white/[0.07] hover:border-white/15'
+                }`}
               >
                 <div className="p-4 flex flex-col lg:flex-row lg:items-center gap-4">
-                  {/* Thumb */}
-                  <div className="w-14 h-20 rounded-xl bg-black border border-white/10 overflow-hidden shrink-0 flex items-center justify-center relative">
+                  {/* Multi-select Checkbox + Thumb */}
+                  <div className="flex items-center gap-3 shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      disabled={post.status === 'processing'}
+                      onChange={() => toggleSelectOne(post.id)}
+                      title="Chọn bài này"
+                      className="w-4 h-4 rounded accent-[#25f4ee] cursor-pointer disabled:opacity-30"
+                    />
+                    <div className="w-14 h-20 rounded-xl bg-black border border-white/10 overflow-hidden shrink-0 flex items-center justify-center relative">
                     {post.media_files[0] && post.media_type === 'images' ? (
                       <img src={post.media_files[0].url} alt="" className="w-full h-full object-cover" />
                     ) : post.media_files[0] ? (
@@ -215,9 +393,10 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
                     ) : (
                       <ImageIcon className="w-5 h-5 text-zinc-600" />
                     )}
-                    <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[9px] font-bold text-zinc-200">
-                      {post.media_type === 'images' ? `${post.media_files.length} ảnh` : 'VID'}
-                    </span>
+                      <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[9px] font-bold text-zinc-200">
+                        {post.media_type === 'images' ? `${post.media_files.length} ảnh` : 'VID'}
+                      </span>
+                    </div>
                   </div>
 
                   {/* Info */}
@@ -282,29 +461,47 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
                       </div>
                     )}
 
-                    {post.tiktok_url && post.status === 'completed' && (
+                    {post.status === 'completed' && post.post_mode !== 'draft' && (
                       <div className="flex flex-wrap items-center gap-2 pt-1">
-                        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 max-w-full">
-                          <Link2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                          <a
-                            href={post.tiktok_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-xs font-mono text-emerald-300 hover:underline truncate max-w-[360px]"
-                          >
-                            {post.tiktok_url}
-                          </a>
-                        </div>
+                        {hasValidLink ? (
+                          <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 max-w-full">
+                            <Link2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            <a
+                              href={post.tiktok_url!}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-xs font-mono text-emerald-300 hover:underline truncate max-w-[360px]"
+                            >
+                              {post.tiktok_url}
+                            </a>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/25">
+                            <Link2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <span className="text-xs text-amber-200/90">
+                              Chưa có link video (đang chờ TikTok duyệt hoặc bấm Cập nhật Tym & Cmt)
+                            </span>
+                          </div>
+                        )}
+
                         <button
                           type="button"
-                          onClick={() => copyText(post.tiktok_url!, post.id)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                            copiedId === post.id
-                              ? 'bg-emerald-500 text-black'
-                              : 'bg-[#25f4ee]/15 hover:bg-[#25f4ee]/25 text-[#25f4ee] border border-[#25f4ee]/30'
+                          onClick={() => {
+                            if (!hasValidLink) {
+                              onToast('info', 'Chưa có link video!');
+                              return;
+                            }
+                            copyText(post.tiktok_url!, post.id);
+                          }}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all ${
+                            !hasValidLink
+                              ? 'bg-white/[0.04] text-zinc-500 border border-white/[0.07] opacity-45 cursor-not-allowed'
+                              : copiedId === post.id
+                                ? 'bg-emerald-500 text-black cursor-pointer'
+                                : 'bg-[#25f4ee]/15 hover:bg-[#25f4ee]/25 text-[#25f4ee] border border-[#25f4ee]/30 cursor-pointer'
                           }`}
                         >
-                          {copiedId === post.id ? (
+                          {copiedId === post.id && hasValidLink ? (
                             <>
                               <Check className="w-3.5 h-3.5" /> Đã copy!
                             </>
@@ -314,31 +511,43 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
                             </>
                           )}
                         </button>
+
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            if (!hasValidLink) {
+                              onToast('info', 'Chưa có link video!');
+                              return;
+                            }
                             setBuffTarget({
                               url: post.tiktok_url!,
                               postId: post.id,
                               title: (post.caption_final || post.caption_raw || '').split('\n')[0],
-                            })
-                          }
-                          title="Buff like / view cho video này"
-                          className="px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 bg-[#fe2c55]/15 hover:bg-[#fe2c55]/25 text-[#ff6080] border border-[#fe2c55]/30 transition-all cursor-pointer"
+                            });
+                          }}
+                          title={hasValidLink ? 'Buff like / view cho video này' : 'Chưa có link video'}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all ${
+                            !hasValidLink
+                              ? 'bg-white/[0.04] text-zinc-500 border border-white/[0.07] opacity-45 cursor-not-allowed'
+                              : 'bg-[#fe2c55]/15 hover:bg-[#fe2c55]/25 text-[#ff6080] border border-[#fe2c55]/30 cursor-pointer'
+                          }`}
                         >
                           <Zap className="w-3.5 h-3.5" /> Buff
                         </button>
-                        <a
-                          href={post.tiktok_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          title="Mở xem bài trên TikTok"
-                          className="p-1.5 rounded-xl bg-white/[0.05] hover:bg-white/10 text-zinc-300 hover:text-white"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
 
-                        {post.stats_updated_at && (
+                        {hasValidLink && (
+                          <a
+                            href={post.tiktok_url!}
+                            target="_blank"
+                            rel="noreferrer"
+                            title="Mở xem bài trên TikTok"
+                            className="p-1.5 rounded-xl bg-white/[0.05] hover:bg-white/10 text-zinc-300 hover:text-white"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+
+                        {post.stats_updated_at && hasValidLink && (
                           <div className="flex items-center gap-1.5 ml-1">
                             <span className="px-2 py-1 rounded-lg bg-white/[0.05] border border-white/10 text-[11px] font-mono font-bold text-zinc-200 flex items-center gap-1">
                               <Eye className="w-3 h-3 text-zinc-400" /> {(post.views_count ?? 0).toLocaleString('vi-VN')}
@@ -426,8 +635,8 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
                     </button>
                     {post.status !== 'processing' && (
                       <button
-                        onClick={() => handleAction(() => api.deletePost(post.id), 'Đã xóa tác vụ.')}
-                        title="Xóa"
+                        onClick={() => openDeletePopup([post.id])}
+                        title="Xóa video / Xóa lịch đăng"
                         className="p-2 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 text-zinc-400 hover:text-rose-400 cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -505,6 +714,115 @@ export const QueuePage: React.FC<QueuePageProps> = ({ posts, onRefresh, onToast 
               <X className="w-4 h-4" />
             </button>
             <video src={previewVideo} controls autoPlay className="w-full rounded-2xl border border-white/15 bg-black" />
+          </div>
+        </div>
+      )}
+
+      {/* Popup chọn Xóa Video hoặc Xóa Lịch Đăng */}
+      {deleteTargetIds && deleteTargetPosts.length > 0 && (
+        <div
+          onClick={() => !deletingMode && setDeleteTargetIds(null)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-[#121218] border border-white/12 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">
+                    Tùy chọn xóa ({deleteStats.total} mục đã chọn)
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    {deleteStats.completedCount > 0 && `${deleteStats.completedCount} bài đã đăng`}
+                    {deleteStats.completedCount > 0 && deleteStats.unpublishedCount > 0 && ' · '}
+                    {deleteStats.unpublishedCount > 0 && `${deleteStats.unpublishedCount} lịch chưa đăng`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(deletingMode)}
+                onClick={() => setDeleteTargetIds(null)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              {/* Option 1: Xóa video */}
+              <div className="rounded-xl bg-rose-500/[0.07] border border-rose-500/30 p-3.5 space-y-2.5">
+                <button
+                  type="button"
+                  disabled={Boolean(deletingMode)}
+                  onClick={() => executeBatchDelete('video')}
+                  className="w-full py-2.5 px-4 rounded-xl bg-rose-500 hover:bg-rose-600 text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-all"
+                >
+                  {deletingMode === 'video' ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" /> Đang xóa video...
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="w-4 h-4" /> Xóa video ({deleteStats.total})
+                    </>
+                  )}
+                </button>
+                {deleteStats.completedCount > 0 && (
+                  <label className="flex items-center gap-2 text-[11.5px] text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={deleteOnTikTok}
+                      disabled={Boolean(deletingMode)}
+                      onChange={(e) => setDeleteOnTikTok(e.target.checked)}
+                      className="accent-rose-500"
+                    />
+                    Xóa luôn bài đã đăng trên kênh TikTok Studio & xóa file trên máy
+                  </label>
+                )}
+              </div>
+
+              {/* Option 2: Xóa lịch đăng (làm mờ nếu đã đăng) */}
+              <div
+                className={`rounded-xl border p-3.5 space-y-1.5 transition-all ${
+                  deleteStats.canDeleteSchedule
+                    ? 'bg-white/[0.03] border-white/12'
+                    : 'bg-white/[0.02] border-white/[0.06]'
+                }`}
+              >
+                <button
+                  type="button"
+                  disabled={Boolean(deletingMode)}
+                  onClick={() => executeBatchDelete('schedule')}
+                  className={`w-full py-2.5 px-4 rounded-xl text-xs font-extrabold flex items-center justify-center gap-2 transition-all ${
+                    deleteStats.canDeleteSchedule
+                      ? 'bg-amber-400 hover:bg-amber-300 text-black cursor-pointer'
+                      : 'bg-white/[0.05] text-zinc-500 opacity-40 cursor-not-allowed'
+                  }`}
+                >
+                  {deletingMode === 'schedule' ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" /> Đang xóa lịch đăng...
+                    </>
+                  ) : (
+                    <>
+                      <CalendarClock className="w-4 h-4" /> Xóa lịch đăng
+                      {deleteStats.canDeleteSchedule ? ` (${deleteStats.unpublishedCount})` : ''}
+                    </>
+                  )}
+                </button>
+                <p className="text-[11px] text-zinc-500 text-center">
+                  {deleteStats.canDeleteSchedule
+                    ? 'Chỉ hủy và xóa các lịch hẹn chưa đăng khỏi hàng đợi.'
+                    : 'Bài đã đăng lên kênh rồi nên nút Xóa lịch đăng bị khóa — hãy chọn Xóa video.'}
+                </p>
+              </div>
+            </div>
           </div>
         </div>
       )}

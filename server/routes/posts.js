@@ -4,13 +4,13 @@ import path from 'node:path';
 import { Router } from 'express';
 import multer from 'multer';
 import { dbApi } from '../db.js';
-import { MUSIC_DIR, RENDERED_DIR, UPLOADS_DIR, ensureDataDirs, safeFilename } from '../utils/paths.js';
+import { MUSIC_DIR, RENDERED_DIR, SCREENSHOTS_DIR, UPLOADS_DIR, ensureDataDirs, safeFilename } from '../utils/paths.js';
 import { buildFinalCaption } from '../utils/spintax.js';
 import { eventBus } from '../services/events.js';
 import { preparePostVideo, probeMedia } from '../services/media.js';
 import { downloadOnlinePreview } from '../services/music.js';
 import { resumePostAfterCaptcha, scanQueue } from '../services/scheduler.js';
-import { syncAccountEngagement } from '../services/tiktok.js';
+import { deleteVideosOnTikTokStudio, syncAccountEngagement } from '../services/tiktok.js';
 
 ensureDataDirs();
 
@@ -291,6 +291,151 @@ router.post('/:id/cancel', (req, res) => {
   });
   eventBus.broadcast('post:updated', updated);
   res.json(updated);
+});
+
+function cleanupLocalPostAssets(post, removeUploads = false) {
+  try {
+    if (post.rendered_file) {
+      const abs = path.join(RENDERED_DIR, post.rendered_file);
+      if (fs.existsSync(abs)) fs.unlinkSync(abs);
+    }
+    if (post.screenshot_file) {
+      const absShot = path.join(SCREENSHOTS_DIR, post.screenshot_file);
+      if (fs.existsSync(absShot)) fs.unlinkSync(absShot);
+    }
+    if (removeUploads && Array.isArray(post.media_files)) {
+      for (const mf of post.media_files) {
+        if (!mf?.filename) continue;
+        const stillUsed = dbApi.raw
+          .prepare('SELECT COUNT(*) AS c FROM posts WHERE id != ? AND media_files LIKE ?')
+          .get(post.id, `%${mf.filename}%`)?.c;
+        if (!stillUsed) {
+          const absUp = path.isAbsolute(mf.filename) ? mf.filename : path.join(UPLOADS_DIR, mf.filename);
+          if (fs.existsSync(absUp)) fs.unlinkSync(absUp);
+        }
+      }
+    }
+  } catch {
+    // ignore file cleanup errors
+  }
+}
+
+router.post('/batch-delete', async (req, res) => {
+  try {
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const ids = [...new Set(rawIds.map((x) => String(x || '').trim()).filter(Boolean))];
+    const mode = req.body?.mode === 'schedule' ? 'schedule' : 'video';
+    const deleteRemote = req.body?.deleteRemote !== false;
+
+    if (ids.length === 0) {
+      return res.status(400).json({ error: 'Chưa chọn bài nào để xóa.' });
+    }
+
+    const posts = ids.map((id) => dbApi.getPost(id)).filter(Boolean);
+    if (posts.length === 0) {
+      return res.status(404).json({ error: 'Không tìm thấy bài đăng nào phù hợp.' });
+    }
+
+    if (mode === 'schedule') {
+      const eligible = posts.filter((p) => p.status !== 'completed' && p.status !== 'processing');
+      if (eligible.length === 0) {
+        return res.status(400).json({
+          error: 'Bài đã đăng lên kênh rồi thì không thể xóa lịch đăng — hãy chọn "Xóa video"!',
+        });
+      }
+
+      const deletedIds = [];
+      for (const p of eligible) {
+        dbApi.raw.prepare("DELETE FROM buff_schedules WHERE post_id = ? AND status = 'scheduled'").run(p.id);
+        cleanupLocalPostAssets(p, false);
+        dbApi.deletePost(p.id);
+        deletedIds.push(p.id);
+        eventBus.broadcast('post:deleted', { id: p.id });
+      }
+      eventBus.broadcast('buff:schedule', { batchDeleted: true });
+
+      return res.json({
+        ok: true,
+        mode: 'schedule',
+        deletedCount: deletedIds.length,
+        skippedCount: posts.length - deletedIds.length,
+        deletedIds,
+      });
+    }
+
+    // mode === 'video': Xóa video trên kênh TikTok Studio (với các bài đã đăng) + xóa file & dữ liệu trên máy
+    const remoteErrors = new Map();
+    if (deleteRemote) {
+      const byAccount = new Map();
+      for (const p of posts) {
+        if (p.status === 'completed' && p.post_mode !== 'draft' && p.account_id) {
+          const arr = byAccount.get(p.account_id) || [];
+          arr.push(p);
+          byAccount.set(p.account_id, arr);
+        }
+      }
+
+      for (const [accountId, accPosts] of byAccount.entries()) {
+        try {
+          const remoteRes = await deleteVideosOnTikTokStudio(accountId, accPosts);
+          for (const r of remoteRes) {
+            if (!r.ok) {
+              remoteErrors.set(r.postId, r.message || 'Không xóa được video trên TikTok Studio.');
+            }
+          }
+        } catch (err) {
+          for (const p of accPosts) {
+            remoteErrors.set(p.id, err?.message || 'Lỗi kết nối TikTok Studio khi xóa video.');
+          }
+        }
+      }
+    }
+
+    const deletedIds = [];
+    const failed = [];
+    const touchedAccounts = new Set();
+
+    for (const p of posts) {
+      if (p.status === 'processing') {
+        failed.push({ id: p.id, error: 'Bài đang trong quá trình đăng, vui lòng đợi xong.' });
+        continue;
+      }
+      if (remoteErrors.has(p.id)) {
+        failed.push({ id: p.id, error: remoteErrors.get(p.id) });
+        continue;
+      }
+
+      const itemMatch = String(p.tiktok_url || '').match(/\/(?:video|photo)\/(\d+)/);
+      if (itemMatch && p.account_id) {
+        dbApi.raw
+          .prepare('DELETE FROM channel_videos WHERE account_id = ? AND item_id = ?')
+          .run(p.account_id, itemMatch[1]);
+        touchedAccounts.add(p.account_id);
+      }
+
+      dbApi.raw.prepare("DELETE FROM buff_schedules WHERE post_id = ? AND status = 'scheduled'").run(p.id);
+      cleanupLocalPostAssets(p, true);
+      dbApi.deletePost(p.id);
+      deletedIds.push(p.id);
+      eventBus.broadcast('post:deleted', { id: p.id });
+    }
+
+    if (touchedAccounts.size > 0) {
+      eventBus.broadcast('engagement:updated', { deleted: deletedIds.length });
+    }
+    eventBus.broadcast('buff:schedule', { batchDeleted: true });
+
+    res.json({
+      ok: failed.length === 0,
+      mode: 'video',
+      deletedCount: deletedIds.length,
+      failedCount: failed.length,
+      deletedIds,
+      failed,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || 'Xóa video thất bại.' });
+  }
 });
 
 router.delete('/:id', (req, res) => {

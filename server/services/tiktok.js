@@ -799,6 +799,307 @@ async function applyTikTokNativeSchedule(root, scheduledIso, onStep) {
   }
 }
 
+async function waitForAllPhotosUploaded(root, page, expectedCount, tracker, timeoutMs, onStep) {
+  const deadline = Date.now() + Math.max(30000, timeoutMs);
+  let consecutiveReady = 0;
+  let lastLoggedCount = -1;
+
+  while (Date.now() < deadline) {
+    await dismissTikTokPopups(root, page);
+
+    const state = await root
+      .evaluate((rootEl) => {
+        const doc = rootEl.ownerDocument || document;
+        const bodyText = (doc.body ? doc.body.innerText : '') || '';
+
+        // 1. Check TikTok Studio's photo counter badge (e.g. "3/35" or "2 / 35")
+        let trayCount = null;
+        const trayMatches = Array.from(bodyText.matchAll(/\b(\d{1,2})\s*\/\s*35\b/g));
+        for (const m of trayMatches) {
+          const n = Number(m[1]);
+          if (n >= 0 && n <= 35) {
+            trayCount = trayCount === null ? n : Math.max(trayCount, n);
+          }
+        }
+
+        // 2. Check visible uploading text / progress bars / loading masks on photo cards
+        const hasUploadingText = /\b(Uploading|Đang tải lên|Đang xử lý ảnh)\b|\b\d{1,2}%/i.test(bodyText);
+        const progressEls = Array.from(
+          doc.querySelectorAll(
+            '[role="progressbar"], [class*="uploading" i], [class*="upload-progress" i], [class*="loading-mask" i], [class*="image-loading" i], [class*="spin" i]'
+          )
+        );
+        const hasVisibleSpinner = progressEls.some((el) => {
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return false;
+          const style = window.getComputedStyle(el);
+          return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+        });
+
+        // 3. Count loaded thumbnail images (blob: or uploaded photo cards, excluding tiny avatar/icons < 44px)
+        const imgs = Array.from(doc.querySelectorAll('img'));
+        let loadedPhotoImgs = 0;
+        let pendingBlobImgs = 0;
+        for (const img of imgs) {
+          const src = img.getAttribute('src') || '';
+          const rect = img.getBoundingClientRect();
+          const isCandidate =
+            src.startsWith('blob:') ||
+            (rect.width >= 48 && rect.height >= 48 && !/avatar|logo|icon/i.test(src + ' ' + (img.className || '')));
+          if (!isCandidate) continue;
+          if (!img.complete || img.naturalWidth === 0) {
+            pendingBlobImgs += 1;
+          } else {
+            loadedPhotoImgs += 1;
+          }
+        }
+
+        // 4. Check Post / Schedule / Draft button enabled state
+        const buttons = Array.from(doc.querySelectorAll('button'));
+        const postBtn = buttons.find((b) => {
+          const t = (b.textContent || '').trim();
+          const e2e = b.getAttribute('data-e2e') || '';
+          return (
+            e2e === 'post_video_button' ||
+            /^(Đăng|Post|Lên lịch|Schedule|Lưu bản nháp|Save draft)$/i.test(t)
+          );
+        });
+        const postEnabled = Boolean(
+          postBtn && !postBtn.disabled && postBtn.getAttribute('aria-disabled') !== 'true'
+        );
+
+        return {
+          trayCount,
+          loadedPhotoImgs,
+          pendingBlobImgs,
+          hasUploadingText,
+          hasVisibleSpinner,
+          postEnabled,
+        };
+      })
+      .catch(() => null);
+
+    if (state) {
+      const detectedCount = state.trayCount !== null ? state.trayCount : state.loadedPhotoImgs;
+      if (detectedCount !== lastLoggedCount && detectedCount >= 0 && detectedCount < expectedCount) {
+        lastLoggedCount = detectedCount;
+        await onStep(
+          68,
+          `Đang chờ TikTok Studio tải đủ ${expectedCount} ảnh (hiện đã lên ${Math.min(detectedCount, expectedCount)}/${expectedCount})...`
+        );
+      }
+
+      const countSatisfied =
+        state.trayCount !== null ? state.trayCount >= expectedCount : state.loadedPhotoImgs >= expectedCount;
+      const networkQuiet = tracker.inFlight === 0 && Date.now() - tracker.lastEventAt >= 2200;
+      const uiClean = !state.hasUploadingText && !state.hasVisibleSpinner && state.pendingBlobImgs === 0;
+
+      if (countSatisfied && networkQuiet && uiClean && state.postEnabled) {
+        consecutiveReady += 1;
+        if (consecutiveReady >= 2) {
+          await onStep(70, `Đã tải xong đầy đủ ${expectedCount}/${expectedCount} ảnh lên TikTok Studio!`);
+          return true;
+        }
+      } else {
+        consecutiveReady = 0;
+      }
+    }
+
+    await sleep(1500);
+  }
+
+  throw new Error(
+    `Quá thời gian chờ tải đủ ${expectedCount} ảnh lên TikTok Studio (mạng/proxy chậm). Đã dừng đăng để tránh bị thiếu ảnh — hãy bấm Thử lại.`
+  );
+}
+
+export async function deleteVideosOnTikTokStudio(accountId, postsToDelete = []) {
+  const account = dbApi.getAccount(accountId);
+  if (!account) throw new Error('Không tìm thấy tài khoản TikTok gắn với video này.');
+  if (activeContexts.has(account.id)) {
+    throw new Error(
+      `Tài khoản "${account.name}" đang mở trình duyệt đăng bài hoặc đăng nhập. Hãy đợi vài giây rồi xóa lại.`
+    );
+  }
+
+  const proxy = account.proxy_id ? dbApi.getProxy(account.proxy_id) : null;
+  const settings = dbApi.getSettings();
+  const context = await launchAccountContext(account, proxy, settings, 'headless');
+  const results = [];
+
+  try {
+    const page = context.pages()[0] || (await context.newPage());
+    await page.goto('https://www.tiktok.com/tiktokstudio/content', {
+      waitUntil: 'domcontentloaded',
+      timeout: 45000,
+    });
+
+    if (page.url().includes('/login')) {
+      const u = dbApi.updateAccount(account.id, { status: 'needs_login' });
+      eventBus.broadcast('account:updated', u);
+      throw new Error(`Tài khoản "${account.name}" chưa đăng nhập hoặc đã hết phiên — hãy đăng nhập lại để xóa video.`);
+    }
+
+    await page
+      .locator('a[href*="/video/"], a[href*="/photo/"]')
+      .first()
+      .waitFor({ state: 'attached', timeout: 14000 })
+      .catch(() => {});
+    await sleep(1800);
+    await dismissTikTokPopups(page, page);
+
+    for (const post of postsToDelete) {
+      const urlMatch = String(post.tiktok_url || '').match(/\/(?:video|photo)\/(\d+)/);
+      let targetItemId = urlMatch ? urlMatch[1] : '';
+
+      const rows = await scrapeStudioContentRows(page).catch(() => []);
+      if (!targetItemId && rows.length > 0) {
+        const matched = rows.find((r) => dbApi.doesTitleMatchPost(post, r.title));
+        if (matched?.itemId) targetItemId = String(matched.itemId);
+      }
+
+      if (!targetItemId) {
+        results.push({ postId: post.id, ok: true, alreadyGone: true, message: 'Không còn trên danh sách kênh' });
+        continue;
+      }
+
+      // Scroll slightly if not yet rendered in virtual list
+      let hasAnchor = (await page.locator(`a[href*="/${targetItemId}"]`).count().catch(() => 0)) > 0;
+      if (!hasAnchor) {
+        for (let s = 0; s < 4 && !hasAnchor; s += 1) {
+          await page.mouse.wheel(0, 900).catch(() => {});
+          await sleep(700);
+          hasAnchor = (await page.locator(`a[href*="/${targetItemId}"]`).count().catch(() => 0)) > 0;
+        }
+      }
+
+      if (!hasAnchor) {
+        results.push({ postId: post.id, ok: true, alreadyGone: true, itemId: targetItemId, message: 'Video đã được xóa trước đó trên kênh' });
+        continue;
+      }
+
+      // Mark the exact row container for this itemId
+      const marked = await page
+        .evaluate((itemId) => {
+          document.querySelectorAll('[data-tt-del-row]').forEach((el) => el.removeAttribute('data-tt-del-row'));
+          const anchors = Array.from(document.querySelectorAll('a[href*="/video/"], a[href*="/photo/"]'));
+          const targetA = anchors.find((a) => (a.href || '').includes(`/${itemId}`));
+          if (!targetA) return false;
+          let row = targetA.parentElement;
+          while (row && row.parentElement) {
+            const next = row.parentElement;
+            const ids = new Set();
+            next.querySelectorAll('a[href*="/video/"], a[href*="/photo/"]').forEach((a) => {
+              const m = (a.href || '').match(/\/(?:video|photo)\/(\d+)/);
+              if (m) ids.add(m[1]);
+            });
+            if (ids.size > 1) break;
+            row = next;
+          }
+          if (!row) return false;
+          row.setAttribute('data-tt-del-row', itemId);
+          row.scrollIntoView({ block: 'center' });
+          return true;
+        }, targetItemId)
+        .catch(() => false);
+
+      if (!marked) {
+        results.push({ postId: post.id, ok: false, itemId: targetItemId, message: 'Không xác định được dòng video trên TikTok Studio' });
+        continue;
+      }
+
+      const rowLoc = page.locator(`[data-tt-del-row="${targetItemId}"]`).first();
+      await rowLoc.hover().catch(() => {});
+      await sleep(600);
+
+      // Step 1: Click direct Delete button or "..." More menu inside the row
+      let openedDeleteConfirm = false;
+      const directDelBtn = rowLoc
+        .locator(
+          '[data-e2e*="delete" i], button[aria-label*="Delete" i], button[aria-label*="Xóa" i], button[aria-label*="Xoá" i]'
+        )
+        .first();
+
+      if (await directDelBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+        await directDelBtn.click().catch(() => {});
+        await sleep(800);
+      } else {
+        // Try explicit "More / ..." trigger or trailing action buttons in the row
+        const moreCandidates = rowLoc.locator(
+          '[data-e2e*="more" i], [aria-label*="More" i], [aria-label*="Thêm" i], [aria-label*="khác" i], [aria-haspopup="menu"], button, [role="button"]'
+        );
+        const btnCount = await moreCandidates.count().catch(() => 0);
+        // Try from rightmost button backward (More "..." button is always the rightmost action icon in TikTok Studio!)
+        for (let idx = btnCount - 1; idx >= Math.max(0, btnCount - 4); idx -= 1) {
+          const btn = moreCandidates.nth(idx);
+          if (!(await btn.isVisible({ timeout: 300 }).catch(() => false))) continue;
+          await btn.click().catch(() => {});
+          await sleep(650);
+
+          const menuDeleteItem = page
+            .locator(
+              '[role="menuitem"], [role="menu"] *, [data-floating-ui-portal] *, [class*="popover" i] *, [class*="dropdown" i] *, li, button'
+            )
+            .filter({ hasText: /^(Xóa|Xoá|Delete|Xóa bài đăng|Xoá bài đăng|Xóa video|Delete post|Delete video)$/i })
+            .last();
+
+          if (await menuDeleteItem.isVisible({ timeout: 700 }).catch(() => false)) {
+            await menuDeleteItem.click().catch(() => {});
+            await sleep(800);
+            openedDeleteConfirm = true;
+            break;
+          }
+        }
+      }
+
+      // Step 2: Click confirmation button in modal dialog
+      const confirmDeleteBtn = page
+        .locator(
+          'div[role="dialog"] button, [data-floating-ui-portal] button, [class*="modal" i] button, button'
+        )
+        .filter({ hasText: /^(Xóa|Xoá|Delete)$/i })
+        .last();
+
+      if (await confirmDeleteBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+        openedDeleteConfirm = true;
+        await confirmDeleteBtn.click().catch(() => {});
+      }
+
+      if (!openedDeleteConfirm) {
+        results.push({
+          postId: post.id,
+          ok: false,
+          itemId: targetItemId,
+          message: 'Không mở được nút Xóa trên TikTok Studio (giao diện TikTok có thể đang đổi hoặc cần xác minh).',
+        });
+        continue;
+      }
+
+      // Step 3: Wait up to 8s for row to disappear from DOM
+      let gone = false;
+      for (let w = 0; w < 10; w += 1) {
+        await sleep(800);
+        const remaining = await page.locator(`a[href*="/${targetItemId}"]`).count().catch(() => 0);
+        if (remaining === 0) {
+          gone = true;
+          break;
+        }
+      }
+
+      results.push({
+        postId: post.id,
+        ok: gone,
+        itemId: targetItemId,
+        message: gone ? 'Đã xóa video khỏi kênh TikTok' : 'Đã bấm xác nhận xóa nhưng video vẫn còn hiển thị trên trang',
+      });
+    }
+
+    return results;
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
 export async function publishPostOnTikTok({
   post,
   account,
@@ -845,7 +1146,39 @@ export async function publishPostOnTikTok({
     await discardUnsavedDraftBanner(root);
     await dismissTikTokPopups(root, page);
 
+    const photoUploadTracker = { inFlight: 0, finished: 0, lastEventAt: Date.now() };
+    const isPhotoUploadReq = (req) => {
+      const m = req.method();
+      if (m !== 'POST' && m !== 'PUT') return false;
+      const u = req.url().toLowerCase();
+      return (
+        u.includes('upload') ||
+        u.includes('tos-') ||
+        u.includes('vod') ||
+        u.includes('imagex') ||
+        u.includes('ibyteimg') ||
+        u.includes('obyte')
+      );
+    };
+    const onReqStart = (req) => {
+      if (isPhotoUploadReq(req)) {
+        photoUploadTracker.inFlight += 1;
+        photoUploadTracker.lastEventAt = Date.now();
+      }
+    };
+    const onReqEnd = (req) => {
+      if (isPhotoUploadReq(req)) {
+        photoUploadTracker.inFlight = Math.max(0, photoUploadTracker.inFlight - 1);
+        photoUploadTracker.finished += 1;
+        photoUploadTracker.lastEventAt = Date.now();
+      }
+    };
+
     if (isPhotoCarousel) {
+      page.on('request', onReqStart);
+      page.on('requestfinished', onReqEnd);
+      page.on('requestfailed', onReqEnd);
+
       await onStep(60, 'Đang chuyển sang chế độ đăng Ảnh cuộn ngang (Photo Carousel)...');
       const photoTab = root
         .locator('button[role="tab"]:has-text("Ảnh"), button[role="tab"]:has-text("Photos")')
@@ -857,6 +1190,7 @@ export async function publishPostOnTikTok({
       const imageInput = root.locator('input[type="file"][accept*="image"]').first();
       await imageInput.waitFor({ state: 'attached', timeout: 15000 });
       await onStep(64, `Đang tải ${imagePaths.length} ảnh cuộn ngang lên TikTok Studio...`);
+      photoUploadTracker.lastEventAt = Date.now();
       await imageInput.setInputFiles(imagePaths);
     } else {
       const fileInput = root.locator('input[type="file"][accept*="video"], input[type="file"]').first();
@@ -901,7 +1235,8 @@ export async function publishPostOnTikTok({
         await sleep(1800);
       }
     } else {
-      await sleep(2000);
+      await onStep(67, `Đang chờ TikTok Studio tải xong đầy đủ ${imagePaths.length} ảnh...`);
+      await waitForAllPhotosUploaded(root, page, imagePaths.length, photoUploadTracker, uploadTimeoutMs, onStep);
       await dismissTikTokPopups(root, page);
     }
 
@@ -1019,6 +1354,11 @@ export async function publishPostOnTikTok({
       .catch(() => {});
     await sleep(400);
     await dismissTikTokPopups(root, page);
+
+    // Final safety check for Photo Carousel: ensure all images are still 100% loaded & zero in-flight uploads right before clicking Post
+    if (isPhotoCarousel) {
+      await waitForAllPhotosUploaded(root, page, imagePaths.length, photoUploadTracker, uploadTimeoutMs, onStep);
+    }
 
     // Submit depending on post_mode
     if (post.post_mode === 'draft') {

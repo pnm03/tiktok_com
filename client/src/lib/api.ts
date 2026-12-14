@@ -142,6 +142,16 @@ export const api = {
   resumePostCaptcha: (id: string) => request<{ ok: boolean }>(`/api/posts/${id}/resume-captcha`, { method: 'POST' }),
   cancelPost: (id: string) => request<PostItem>(`/api/posts/${id}/cancel`, { method: 'POST' }),
   deletePost: (id: string) => request<{ ok: boolean }>(`/api/posts/${id}`, { method: 'DELETE' }),
+  batchDeletePosts: (payload: { ids: string[]; mode: 'schedule' | 'video'; deleteRemote?: boolean }) =>
+    request<{
+      ok: boolean;
+      mode: 'schedule' | 'video';
+      deletedCount: number;
+      skippedCount?: number;
+      failedCount?: number;
+      deletedIds: string[];
+      failed?: { id: string; error: string }[];
+    }>('/api/posts/batch-delete', { method: 'POST', body: JSON.stringify(payload) }),
   getEngagement: (accountId = 'all') =>
     request<EngagementResponse>(`/api/posts/engagement?accountId=${encodeURIComponent(accountId)}`),
   syncEngagement: (accountIds?: string[]) =>
