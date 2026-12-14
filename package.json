@@ -1,0 +1,26 @@
+{
+  "name": "tiktok-studio-pro",
+  "version": "1.0.0",
+  "description": "Multi-account TikTok content studio, music mixer, proxy manager, and automated scheduler",
+  "type": "module",
+  "scripts": {
+    "server": "node server/index.js",
+    "client": "npm --prefix client run dev",
+    "dev": "concurrently -n API,WEB -c cyan,magenta \"npm run server\" \"npm run client\"",
+    "build": "npm --prefix client run build",
+    "start": "node server/index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "ffmpeg-static": "^5.2.0",
+    "ffprobe-static": "^3.1.0",
+    "https-proxy-agent": "^7.0.6",
+    "multer": "^1.4.5-lts.1",
+    "playwright-core": "^1.51.1",
+    "socks-proxy-agent": "^8.0.5"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

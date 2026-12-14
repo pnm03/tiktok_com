@@ -1,0 +1,9 @@
+node_modules/
+client/node_modules/
+data/
+*.log
+*.tsbuildinfo
+.env
+_backup_*/
+Buff_TikTok_Integration/
+Fix_Buff_GiuChrome_LichSu/
